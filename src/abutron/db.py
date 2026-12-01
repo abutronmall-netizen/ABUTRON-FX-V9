@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy import (Column, Float, Integer, String, Text, DateTime,
-                        UniqueConstraint, create_engine, func, select)
+                        UniqueConstraint, create_engine, func, select, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from .config import ENGINE_DB, PORTAL_DB
@@ -316,7 +316,19 @@ def _migrate_columns(engine, table: str, columns: Dict[str, str]) -> None:
 
 class EngineDB:
     def __init__(self, path: str = ENGINE_DB):
-        self._engine = create_engine(f"sqlite:///{path}", future=True)
+        # WAL mode: readers don't block writers and writers don't block
+        # readers. synchronous=NORMAL is safe with WAL and avoids an
+        # fsync on every commit. This alone removes the per-write disk
+        # stall that dominated the tick-loop hot path.
+        self._engine = create_engine(
+            f"sqlite:///{path}", future=True,
+            connect_args={"check_same_thread": False},
+        )
+        with self._engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA synchronous=NORMAL"))
+            conn.execute(text("PRAGMA temp_store=MEMORY"))
+            conn.execute(text("PRAGMA cache_size=-65536"))  # 64 MB page cache
         self._session: Optional[Session] = None
         self._thread = threading.current_thread()
         with _lock:
@@ -417,6 +429,18 @@ class EngineDB:
         row = self.session.get(CandidateRow, candidate_id)
         return _row_dict(row) if row else None
 
+    def get_candidates_batch(
+        self, candidate_ids: List[str]
+    ) -> Dict[str, Dict[str, Any]]:
+        """Fetch multiple candidates in one query (avoids N+1 pattern).
+
+        Returns a dict keyed by candidate_id; missing IDs are absent.
+        """
+        if not candidate_ids:
+            return {}
+        stmt = select(CandidateRow).where(CandidateRow.candidate_id.in_(candidate_ids))
+        return {r.candidate_id: _row_dict(r) for r in self.session.scalars(stmt)}
+
     def set_candidate_state(self, candidate_id: str, state: str,
                             reason_code: str = "") -> None:
         with _lock:
@@ -503,6 +527,43 @@ class EngineDB:
             ctrl.activation_revision = revision
             ctrl.last_ack_at = ack_at
             self.session.commit()
+
+    def commit(self) -> None:
+        """Commit all pending writes. Call once at the end of a tick
+        when using the batch_* insert methods to avoid per-row commits."""
+        with _lock:
+            self.session.commit()
+
+    # -- batch inserts (defer commit to end-of-tick) -------------------
+    def add_candidates_batch(self, cands: List[Dict[str, Any]]) -> List[str]:
+        """Insert multiple candidates, skipping duplicate replay_keys.
+
+        Returns the list of candidate_ids that were actually inserted.
+        All inserts are staged in the session; call ``commit()`` once
+        after the batch to persist them with a single fsync (WAL mode).
+        """
+        inserted: List[str] = []
+        with _lock:
+            s = self.session
+            for cand in cands:
+                if s.scalar(select(CandidateRow).where(
+                        CandidateRow.replay_key == cand["replay_key"])):
+                    continue
+                s.add(CandidateRow(**cand))
+                inserted.append(cand.get("candidate_id", ""))
+        return inserted
+
+    def add_receipts_batch(self, receipts: List[Dict[str, Any]]) -> None:
+        """Stage multiple order receipts; call ``commit()`` to persist."""
+        with _lock:
+            for r in receipts:
+                self.session.add(OrderReceiptRow(**r))
+
+    def add_ledger_batch(self, rows: List[Dict[str, Any]]) -> None:
+        """Stage multiple ledger rows; call ``commit()`` to persist."""
+        with _lock:
+            for row in rows:
+                self.session.add(LedgerRow(**row))
 
     # -- broker link attempts (rate limiting) -------------------------
     def count_recent_link_attempts(self, owner_id: str,
@@ -614,7 +675,13 @@ class EngineDB:
 
 class PortalDB:
     def __init__(self, path: str = PORTAL_DB):
-        self._engine = create_engine(f"sqlite:///{path}", future=True)
+        self._engine = create_engine(
+            f"sqlite:///{path}", future=True,
+            connect_args={"check_same_thread": False},
+        )
+        with self._engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA synchronous=NORMAL"))
         with _lock:
             Base.metadata.create_all(self._engine)
         self._session: Optional[Session] = None

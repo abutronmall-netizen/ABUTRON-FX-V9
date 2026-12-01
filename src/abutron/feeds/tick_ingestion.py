@@ -28,10 +28,48 @@ from __future__ import annotations
 import glob
 import json
 import os
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from ..analytics.orderflow import Trade
+
+# -- directory listing cache --------------------------------------------
+# glob.glob() scans the directory on every call. The feed readers call
+# it multiple times per tick per account. Cache directory listings with
+# a short TTL (2 s) so repeated reads within a tick reuse the listing.
+_DIR_CACHE: Dict[str, tuple] = {}
+_DIR_CACHE_LOCK = threading.Lock()
+_DIR_CACHE_TTL = 2.0
+
+
+def _cached_dir_files(directory: str, prefix: str = "",
+                      suffix: str = "") -> List[str]:
+    """Return sorted files in ``directory`` matching prefix/suffix.
+
+    Cached for ``_DIR_CACHE_TTL`` seconds. Falls back to glob.glob if
+    the directory is missing or the cache is stale.
+    """
+    key = f"{directory}|{prefix}|{suffix}"
+    now = time.time()
+    with _DIR_CACHE_LOCK:
+        cached = _DIR_CACHE.get(key)
+        if cached is not None and now - cached[0] < _DIR_CACHE_TTL:
+            return cached[1]
+    if not os.path.isdir(directory):
+        return []
+    try:
+        files = sorted(
+            f for f in os.listdir(directory)
+            if f.startswith(prefix) and f.endswith(suffix)
+        )
+    except OSError:
+        return []
+    full = [os.path.join(directory, f) for f in files]
+    with _DIR_CACHE_LOCK:
+        _DIR_CACHE[key] = (now, full)
+    return full
 
 
 @dataclass
@@ -94,8 +132,7 @@ class TickIngestion:
         ``prepare_signal_data()``.
         """
         result: Dict[str, List[Trade]] = {}
-        pattern = os.path.join(self.dir, self.TRADE_PREFIX + "*.txt")
-        for path in sorted(glob.glob(pattern)):
+        for path in _cached_dir_files(self.dir, self.TRADE_PREFIX, ".txt"):
             try:
                 with open(path, "r") as fh:
                     data = json.load(fh)
@@ -148,8 +185,7 @@ class TickIngestion:
         This is the ``depth`` argument for ``prepare_signal_data()``.
         """
         result: Dict[str, Dict[str, Any]] = {}
-        pattern = os.path.join(self.dir, self.DEPTH_PREFIX + "*.txt")
-        for path in sorted(glob.glob(pattern)):
+        for path in _cached_dir_files(self.dir, self.DEPTH_PREFIX, ".txt"):
             try:
                 with open(path, "r") as fh:
                     data = json.load(fh)
@@ -178,8 +214,7 @@ class TickIngestion:
         verifying the broker-side bar data matches offline data.
         """
         bars: List[Dict[str, Any]] = []
-        pattern = os.path.join(self.dir, self.BARS_PREFIX + "*.txt")
-        for path in sorted(glob.glob(pattern)):
+        for path in _cached_dir_files(self.dir, self.BARS_PREFIX, ".txt"):
             try:
                 with open(path, "r") as fh:
                     data = json.load(fh)
@@ -203,8 +238,7 @@ class TickIngestion:
     # ------------------------------------------------------------------
     def load_identity(self) -> Optional[Dict[str, Any]]:
         """Load the latest account identity export."""
-        pattern = os.path.join(self.dir, self.IDENT_PREFIX + "*.txt")
-        matches = sorted(glob.glob(pattern))
+        matches = _cached_dir_files(self.dir, self.IDENT_PREFIX, ".txt")
         if not matches:
             return None
         try:

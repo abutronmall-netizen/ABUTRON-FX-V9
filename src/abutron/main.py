@@ -79,20 +79,41 @@ class ApexRuntime:
         readers. Here it drives the decision pipeline with whatever
         candles the worker has staged; feeds with no fresh export simply
         produce no candidates (a legitimate no-signal outcome).
+
+        Accounts are processed concurrently via a thread pool so that
+        I/O-bound feed reads (glob/CSV) and DB queries for one account
+        overlap with CPU-bound brain inference for another, instead of
+        serialising every account behind the slowest one.
         """
-        for acct in engine_db.list_accounts():
-            if not acct["effective_on"]:
-                continue
-            if not acct["desired_on"]:
-                continue
-            conn = acct["connection_id"]
-            try:
-                self._run_account_tick(acct)
-            except Exception as e:  # never let one account kill the loop
-                self.log.append(_safe_event(
-                    "engine.tick_error", connection_id=conn,
-                    broker=acct["broker"], execution_state="UNKNOWN",
-                    reason_code=f"TICK_ERROR:{type(e).__name__}"))
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        accounts = [
+            a for a in engine_db.list_accounts()
+            if a["effective_on"] and a["desired_on"]
+        ]
+        if not accounts:
+            return
+        # Refresh the manifest cache once before fanning out.
+        if self._manifest_cache is None:
+            self._manifest_cache = build_instrument_manifest(
+                engine_db.list_accounts())
+
+        max_workers = max(1, min(8, len(accounts)))
+        with ThreadPoolExecutor(max_workers=max_workers,
+                                 thread_name_prefix="engine-tick") as pool:
+            futures = {}
+            for acct in accounts:
+                fut = pool.submit(self._run_account_tick, acct)
+                futures[fut] = acct
+            for fut in as_completed(futures):
+                acct = futures[fut]
+                conn = acct["connection_id"]
+                try:
+                    fut.result()
+                except Exception as e:  # never let one account kill the loop
+                    self.log.append(_safe_event(
+                        "engine.tick_error", connection_id=conn,
+                        broker=acct["broker"], execution_state="UNKNOWN",
+                        reason_code=f"TICK_ERROR:{type(e).__name__}"))
 
     def _run_account_tick(self, acct: dict) -> None:
         # The worker stages native exports; feed readers ingest them.
@@ -154,13 +175,35 @@ class ApexRuntime:
                     self.dispatcher.dispatch_account(acct["connection_id"])
 
     def dispatch_loop(self) -> None:
-        """Dispatch any RESERVED candidates every tick."""
+        """Dispatch any RESERVED candidates every tick.
+
+        Accounts are dispatched concurrently so that broker gateway
+        calls (which may involve Wine/subprocess I/O) for one account
+        overlap with DB reads for another.
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         while not self._stop.is_set():
             try:
-                for acct in engine_db.list_accounts():
-                    if acct["effective_on"] and acct["desired_on"]:
-                        self.dispatcher.dispatch_account(
-                            acct["connection_id"])
+                accounts = [
+                    a for a in engine_db.list_accounts()
+                    if a["effective_on"] and a["desired_on"]
+                ]
+                if accounts:
+                    max_workers = max(1, min(8, len(accounts)))
+                    with ThreadPoolExecutor(
+                            max_workers=max_workers,
+                            thread_name_prefix="dispatch") as pool:
+                        futures = {}
+                        for acct in accounts:
+                            fut = pool.submit(
+                                self.dispatcher.dispatch_account,
+                                acct["connection_id"])
+                            futures[fut] = acct["connection_id"]
+                        for fut in as_completed(futures):
+                            try:
+                                fut.result()
+                            except Exception:
+                                pass
             except Exception:
                 pass
             self._stop.wait(ENGINE_TICK_SECONDS)

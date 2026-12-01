@@ -82,12 +82,9 @@ class BrainEnsemble:
             return EnsemblePrediction("HOLD", 0.0, 0.0, 1.0, members=0)
 
         probs = []
-        mc_stacks: List[np.ndarray] = []
         for m in self.members:
             p = m.predict(x)
             probs.append(p)
-            if self.mc_samples > 1:
-                mc_stacks.append(m.predict_mc(x, n=self.mc_samples))
 
         # blended class probabilities (weighted)
         total_w = sum(m.weight for m in self.members) or 1.0
@@ -117,11 +114,24 @@ class BrainEnsemble:
         conviction = float(min(1.0, abs(edge)))
 
         # --- uncertainty: ensemble disagreement + MC-dropout spread ---
+        # Compute ensemble disagreement first. Only run the expensive
+        # Monte-Carlo dropout passes (mc_samples × members forward
+        # passes) when the ensemble is genuinely uncertain. When
+        # conviction is already strong, MC spread would be negligible
+        # and only adds compute without changing the decision — the
+        # uncertainty is reported, never used as a trade gate.
         dis = 0.0
         if len(probs) > 1:
             mean_p = np.mean(probs, axis=0)
             dis = float(np.mean(np.sqrt(np.mean(
                 (np.asarray(probs) - mean_p) ** 2, axis=0))))
+
+        mc_stacks: List[np.ndarray] = []
+        if self.mc_samples > 1 and dis > 0.15:
+            # Ensemble is uncertain enough that MC spread matters.
+            for m in self.members:
+                mc_stacks.append(m.predict_mc(x, n=self.mc_samples))
+
         mc_spread = 0.0
         if mc_stacks:
             mc_mean = np.mean(np.stack(mc_stacks), axis=0)

@@ -90,7 +90,11 @@ class NativeDispatcher:
         if candidate_ids is not None:
             allowed = set(candidate_ids)
             eligible_ids = [cid for cid in eligible_ids if cid in allowed]
-        candidates = [self._load_candidate(cid) for cid in eligible_ids]
+        # Batch-load all candidates in one query instead of N individual
+        # session.get() calls (N+1 → 1).
+        candidates_by_id = db.engine_db.get_candidates_batch(eligible_ids)
+        candidates = [candidates_by_id[cid] for cid in eligible_ids
+                      if cid in candidates_by_id]
         results = {"connection_id": connection_id, "sent": 0,
                    "ack": 0, "unknown": 0, "rejected": 0,
                    "details": []}
@@ -126,10 +130,13 @@ class NativeDispatcher:
         from .state import state_machine
         from ..events import make_event
         allowed = set(candidate_ids) if candidate_ids is not None else None
-        for cid in self._reserved_candidate_ids(connection_id):
-            if allowed is not None and cid not in allowed:
-                continue
-            cand = self._load_candidate(cid)
+        reserved_ids = self._reserved_candidate_ids(connection_id)
+        if allowed is not None:
+            reserved_ids = [cid for cid in reserved_ids if cid in allowed]
+        # Batch-load all reserved candidates in one query.
+        cands_by_id = db.engine_db.get_candidates_batch(reserved_ids)
+        for cid in reserved_ids:
+            cand = cands_by_id.get(cid)
             if cand is None:
                 continue
             if cand.get("execution_state") not in ("RESERVED", "SEND"):
