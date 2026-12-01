@@ -47,3 +47,17 @@ ReportHistory-*.xlsx
 *.sqlite3
 *.sqlite3-*
 *.private.json
+
+# Production snapshot hygiene (2026-12-01): never commit secrets, host env, runtime data
+.env.*
+!*.env.example
+*.secret
+*.p12
+*.pfx
+credentials*.json
+manager-identities.env
+*.sqlite
+*.sqlite3
+*.log
+*.backup-*
+*.bak
