@@ -135,7 +135,7 @@ class FullStagedTransferContractTests(unittest.TestCase):
             self.assertNotRegex(text,r"-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----")
             self.assertNotRegex(text,r"gh[opusr]_[A-Za-z0-9_]{20,}")
             self.assertNotRegex(text,r"github_pat_[A-Za-z0-9_]{20,}")
-            self.assertNotIn("32456207",text)
+            self.assertNotIn("99996207",text)
 
     def test_staged_bundle_contains_only_reviewable_utf8_files(self):
         stage=ROOT
