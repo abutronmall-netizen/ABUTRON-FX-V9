@@ -1091,8 +1091,26 @@ class EntryQualityGate:
             dec.reasons = [r for r in dec.reasons if r not in _tf_drop]
             dec.min_stop_distance = None
             dec.allow = not dec.reasons
+        _db_cand = str(cand.get("strategy", "")).startswith("DIPBUY")
+        if _db_cand:
+            # p21: DIPBUY carries its own daily rules. Drop the M5/M15 signal filters and the
+            # watch-only list of the other strategies; ALL account guards stay (2 % daily cap,
+            # max trades/day, max concurrent, core group cap, loss-streak pause, two strikes, side brake).
+            # One-open / cooldown are relaxed ONLY to let the other DIPBUY arm stack on its own
+            # symbol (the module knows it holds that arm): REPORT.md allows one MR1 + one MR2.
+            from . import dipbuy as _dbm
+            _db_drop = {"TREND_MISALIGNED", "HTF_TREND_V2_AGAINST", "DATA_MISSING_ATR",
+                        "DATA_MISSING_TREND", "DATA_MISSING_HTF"} | set(vp_enf or [])
+            if sym in set(_dbm.symbols()):
+                _db_drop.add("WATCH_ONLY_SYMBOL")
+            if cand.get("dipbuy_stack_ok"):
+                _db_drop |= {"SAME_SYMBOL_SIDE_ALREADY_OPEN", "SYMBOL_COOLDOWN"}
+            dec.reasons = [r for r in dec.reasons if r not in _db_drop]
+            dec.min_stop_distance = None
+            dec.allow = not dec.reasons
         block = (not dec.allow) and mode == "enforce"
-        if sym in (self.cfg.watch_only_symbols or ()):
+        if sym in (self.cfg.watch_only_symbols or ()) and not (
+                _db_cand and sym in set(_dbm.symbols())):
             block = True   # watch-only: never ordered, whatever the mode
             if "WATCH_ONLY_SYMBOL" not in dec.reasons:
                 dec.reasons.append("WATCH_ONLY_SYMBOL")
