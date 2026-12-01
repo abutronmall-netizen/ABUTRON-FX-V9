@@ -8,8 +8,11 @@ and changes nothing about execution.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -17,6 +20,28 @@ import requests
 
 from ..config import (GEMMA_ENABLED, GEMMA_BASE_URL, GEMMA_MODEL,
                       GEMMA_TIMEOUT_S, GEMMA_MAX_RETRIES)
+
+
+def _score_cache_key(context: Dict[str, Any]) -> Optional[str]:
+    """Build a stable cache key from the compact score context.
+
+    Only the fields that affect the Gemma output are hashed; volatile
+    fields (bar counts, raw close arrays) are summarised so that
+    consecutive ticks with minor data additions still hit the cache.
+    Returns None if the context lacks a symbol (non-cacheable).
+    """
+    sym = str(context.get("symbol", ""))
+    if not sym:
+        return None
+    parts = [
+        sym,
+        str(context.get("bars", 0)),
+        str(context.get("last_close", 0.0)),
+        str(list(context.get("recent_closes", []))[-5:]),
+        str(context.get("regime_counts", {})),
+    ]
+    raw = "|".join(parts)
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 @dataclass
@@ -169,7 +194,15 @@ class GemmaScoreAdvisor:
     while Gemma supplies bounded per-channel trust/bias. If the gateway is
     disabled or fails, the caller keeps deterministic scores and records
     ``deterministic_apex`` provenance. Gemma is never on the order path.
+
+    Results are cached with a short TTL (60 s) keyed by the compact
+    context signature so that repeated ``build_signal_bundle`` calls for
+    the same symbol window within a tick do not re-issue an HTTP request.
+    This keeps the decision path non-blocking in practice: the worst-case
+    cost is one cached lookup, not a 20-second HTTP round-trip.
     """
+
+    _CACHE_TTL_S = 60.0
 
     def __init__(self, base_url: str = GEMMA_BASE_URL,
                  model: str = GEMMA_MODEL, enabled: bool = GEMMA_ENABLED,
@@ -180,6 +213,8 @@ class GemmaScoreAdvisor:
         self.enabled = enabled
         self.timeout = timeout
         self.max_retries = max_retries
+        self._cache: Dict[str, tuple] = {}
+        self._cache_lock = threading.Lock()
 
     def is_configured(self) -> bool:
         return self.enabled and bool(self.base_url)
@@ -195,6 +230,19 @@ class GemmaScoreAdvisor:
         }
         if not self.is_configured():
             return fallback
+
+        # Check cache first — avoids repeated HTTP calls for the same
+        # symbol window within the TTL.
+        cache_key = _score_cache_key(context)
+        if cache_key is not None:
+            with self._cache_lock:
+                cached = self._cache.get(cache_key)
+                if cached is not None:
+                    ts, result = cached
+                    if time.time() - ts < self._CACHE_TTL_S:
+                        return result
+        else:
+            cache_key = ""  # non-cacheable context (e.g. missing symbol)
         payload = {
             "model": self.model,
             "messages": [
@@ -212,20 +260,33 @@ class GemmaScoreAdvisor:
                 if r.status_code != 200:
                     if attempt < self.max_retries:
                         continue
-                    return {**fallback, "reason": f"GEMMA_HTTP_{r.status_code}"}
+                    return self._store_result(
+                        cache_key, {**fallback,
+                                    "reason": f"GEMMA_HTTP_{r.status_code}"})
                 content = r.json()["choices"][0]["message"]["content"]
                 parsed = self._parse_scores(content)
-                return {"source": "gemma_gateway", "model": self.model,
-                        "reason": str(parsed.get("reason", "OK")),
-                        "weights": parsed["weights"],
-                        "scores": parsed["scores"]}
+                result = {"source": "gemma_gateway", "model": self.model,
+                          "reason": str(parsed.get("reason", "OK")),
+                          "weights": parsed["weights"],
+                          "scores": parsed["scores"]}
+                return self._store_result(cache_key, result)
             except (requests.RequestException, KeyError, ValueError,
                     json.JSONDecodeError, TypeError) as exc:
                 if attempt < self.max_retries:
                     continue
-                return {**fallback,
-                        "reason": f"GEMMA_ERROR:{type(exc).__name__}"}
-        return {**fallback, "reason": "GEMMA_RETRIES_EXHAUSTED"}
+                return self._store_result(
+                    cache_key, {**fallback,
+                                "reason": f"GEMMA_ERROR:{type(exc).__name__}"})
+        return self._store_result(cache_key, {**fallback,
+                                             "reason": "GEMMA_RETRIES_EXHAUSTED"})
+
+    def _store_result(self, cache_key: str,
+                      result: Dict[str, Any]) -> Dict[str, Any]:
+        """Store a result in the TTL cache and return it."""
+        if cache_key:
+            with self._cache_lock:
+                self._cache[cache_key] = (time.time(), result)
+        return result
 
     @staticmethod
     def _bounded(value: Any, lo: float, hi: float, default: float) -> float:

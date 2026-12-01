@@ -44,6 +44,20 @@ SIGNAL_SLOT_NAMES = (
 SIGNAL_SLOT_INDICES = tuple(FEATURE_NAMES.index(n) for n in SIGNAL_SLOT_NAMES)
 AGENT_KEYS = ("trend", "meanrev", "breakout", "carry")
 
+# Module-level cache for the OrderFlowEngine. Instantiating it inside
+# build_signal_bundle() per call was pure waste — it's stateless and
+# safe to reuse across calls.
+_ORDER_FLOW_ENGINE: "object | None" = None
+
+
+def _get_orderflow_engine():
+    """Return a shared OrderFlowEngine instance (created once, reused)."""
+    global _ORDER_FLOW_ENGINE
+    if _ORDER_FLOW_ENGINE is None:
+        from ..analytics.orderflow import OrderFlowEngine
+        _ORDER_FLOW_ENGINE = OrderFlowEngine()
+    return _ORDER_FLOW_ENGINE
+
 
 def _clip(x: float, lo: float = -1.0, hi: float = 1.0) -> float:
     try:
@@ -320,16 +334,40 @@ def _rolling_z(x: np.ndarray, period: int) -> np.ndarray:
     return np.clip(out, -8.0, 8.0)
 
 
+def _iir_wilder(u: np.ndarray, alpha: float, seed: float):
+    """y[i] = alpha*u[i] + (1-alpha)*y[i-1], with y[-1] = seed.
+
+    scipy.signal.lfilter with an explicit initial state (zi) reproduces the
+    original Python recursion to float rounding (~1e-12); without zi the
+    seed would be ignored (the p22 review found the cherry-picked version
+    did exactly that). Returns None when scipy is unavailable.
+    """
+    try:
+        from scipy.signal import lfilter
+    except ImportError:  # pragma: no cover - server venv has scipy
+        return None
+    y, _ = lfilter([alpha], [1.0, -(1.0 - alpha)], np.asarray(u, dtype=float),
+                   zi=[(1.0 - alpha) * seed])
+    return y
+
+
 def _ema_series(x: np.ndarray, period: int) -> np.ndarray:
     out = np.zeros_like(x, dtype=float)
-    if len(x) < period:
+    n = len(x)
+    if n < period:
         return out
     k = 2.0 / (period + 1.0)
     e = float(np.mean(x[:period]))
     out[period - 1] = e
-    for i in range(period, len(x)):
-        e = k * float(x[i]) + (1.0 - k) * e
-        out[i] = e
+    if n > period:
+        y = _iir_wilder(x[period:], k, e)
+        if y is not None:
+            out[period:] = y
+        else:
+            xs = [float(v) for v in x]
+            for i in range(period, n):
+                e = k * xs[i] + (1.0 - k) * e
+                out[i] = e
     return out
 
 
@@ -341,11 +379,20 @@ def _rsi_series(x: np.ndarray, period: int = 14) -> np.ndarray:
     losses = np.maximum(-np.diff(x), 0.0)
     ag = float(np.mean(gains[:period]))
     al = float(np.mean(losses[:period]))
-    for i in range(period, len(gains)):
-        ag = (ag * (period - 1) + float(gains[i])) / period
-        al = (al * (period - 1) + float(losses[i])) / period
-        idx = i + 1
-        out[idx] = 100.0 if al <= 1e-12 else 100.0 - 100.0 / (1.0 + ag / al)
+    if len(gains) > period:
+        alpha = 1.0 / period
+        sg = _iir_wilder(gains[period:], alpha, ag)
+        sl = _iir_wilder(losses[period:], alpha, al)
+        if sg is not None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                rsi = np.where(sl <= 1e-12, 100.0, 100.0 - 100.0 / (1.0 + sg / sl))
+            out[period + 1:] = rsi
+        else:
+            g = [float(v) for v in gains]; lo = [float(v) for v in losses]
+            for i in range(period, len(gains)):
+                ag = (ag * (period - 1) + g[i]) / period
+                al = (al * (period - 1) + lo[i]) / period
+                out[i + 1] = 100.0 if al <= 1e-12 else 100.0 - 100.0 / (1.0 + ag / al)
     return out
 
 
@@ -373,22 +420,40 @@ def _adx_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
     mdm = np.maximum(l[:-1] - l[1:], 0.0)
     plus = np.where((pdm > mdm) & (pdm > 0), pdm, 0.0)
     minus = np.where((mdm > pdm) & (mdm > 0), mdm, 0.0)
-    str_ = float(np.mean(tr[1:period + 1]))
-    sp = float(np.mean(plus[:period]))
-    sm = float(np.mean(minus[:period]))
-    for i in range(period, len(plus)):
-        str_ = (float(tr[i + 1]) + (period - 1) * str_) / period
-        sp = (float(plus[i]) + (period - 1) * sp) / period
-        sm = (float(minus[i]) + (period - 1) * sm) / period
-        pdi = 100.0 * sp / (str_ + 1e-12)
-        mdi = 100.0 * sm / (str_ + 1e-12)
-        dx[i + 1] = 100.0 * abs(pdi - mdi) / (pdi + mdi + 1e-12)
+    str0 = float(np.mean(tr[1:period + 1]))
+    sp0 = float(np.mean(plus[:period]))
+    sm0 = float(np.mean(minus[:period]))
+    alpha = 1.0 / period
+    # Original recursion: for i in [period, len(plus)): smooth tr[i+1], plus[i],
+    # minus[i]; dx[i+1] = ... (dx[:period+1] stays 0).
+    if len(plus) > period:
+        st = _iir_wilder(tr[period + 1:], alpha, str0)
+        sp = _iir_wilder(plus[period:], alpha, sp0)
+        sm = _iir_wilder(minus[period:], alpha, sm0)
+        if st is not None:
+            pdi = 100.0 * sp / (st + 1e-12)
+            mdi = 100.0 * sm / (st + 1e-12)
+            dx[period + 1:] = 100.0 * np.abs(pdi - mdi) / (pdi + mdi + 1e-12)
+        else:
+            str_, sp_, sm_ = str0, sp0, sm0
+            for i in range(period, len(plus)):
+                str_ = (float(tr[i + 1]) + (period - 1) * str_) / period
+                sp_ = (float(plus[i]) + (period - 1) * sp_) / period
+                sm_ = (float(minus[i]) + (period - 1) * sm_) / period
+                pdi = 100.0 * sp_ / (str_ + 1e-12)
+                mdi = 100.0 * sm_ / (str_ + 1e-12)
+                dx[i + 1] = 100.0 * abs(pdi - mdi) / (pdi + mdi + 1e-12)
     adx = np.zeros(n, dtype=float)
     if n >= period * 2:
-        adx[period * 2 - 1] = float(np.mean(dx[period:period * 2]))
-        alpha = 1.0 / period
-        for i in range(period * 2, n):
-            adx[i] = alpha * dx[i] + (1.0 - alpha) * adx[i - 1]
+        a0 = float(np.mean(dx[period:period * 2]))
+        adx[period * 2 - 1] = a0
+        if n > period * 2:
+            y = _iir_wilder(dx[period * 2:], alpha, a0)
+            if y is not None:
+                adx[period * 2:] = y
+            else:
+                for i in range(period * 2, n):
+                    adx[i] = alpha * dx[i] + (1.0 - alpha) * adx[i - 1]
     return adx
 
 
@@ -679,7 +744,7 @@ def build_signal_bundle(
     true_of_bars = true_fp_bars = depth_bars = proxy_bars = 0
     from ..analytics.orderflow import OrderFlowEngine
     from ..analytics.footprint import VolumeFootprintBuilder
-    of_engine = OrderFlowEngine()
+    of_engine = _get_orderflow_engine()
     rolling_vols: List[float] = []
     for i in range(n):
         price_scale = abs(points[i]) if points[i] > 0 else max(abs(closes[i]) * 1e-5, 1e-9)

@@ -167,14 +167,18 @@ class ApexEngine:
         # as feature contributors + diagnostics.
         from ..config import (BRAIN_MIN_CONFIDENCE, BRAIN_MAX_UNCERTAINTY,
                               BRAIN_MAX_CONVICTION, BRAIN_MC_SAMPLES,
-                              BRAIN_ENSEMBLE_SEED, BRAIN_SIZE_CAP)
+                              BRAIN_MC_ENABLED, BRAIN_ENSEMBLE_SEED,
+                              BRAIN_SIZE_CAP)
         self._brain_cfg = {
             "min_confidence": BRAIN_MIN_CONFIDENCE,
             "max_uncertainty": BRAIN_MAX_UNCERTAINTY,
             "max_conviction": BRAIN_MAX_CONVICTION,
             "size_cap": BRAIN_SIZE_CAP,
         }
-        self._brain_mc_samples = BRAIN_MC_SAMPLES
+        # MC dropout is pure overhead in aggressive mode (uncertainty is
+        # reported but never gated). Disable it to skip 16x forward passes.
+        self._brain_mc_samples = (BRAIN_MC_SAMPLES if BRAIN_MC_ENABLED
+                                  else 1)
         self._brain_seed = BRAIN_ENSEMBLE_SEED
         # Trained-brain root for per-symbol brains (data/brains/<slug>_m5).
         self._brain_root = brain_root or default_brain_root()
