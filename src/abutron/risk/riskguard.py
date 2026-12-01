@@ -47,6 +47,10 @@ class TradeProposal:
     stop_loss: float
     take_profit: float
     stop_risk_usd: float    # computed USD stop-risk (from RiskEngine geometry)
+    # When set, concentration / total-exposure use this broker-dollar
+    # figure instead of volume_lots * price (which is not USD for a
+    # model's size fraction, or for FX/index contract lots).
+    exposure_usd: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items()}
@@ -123,8 +127,16 @@ class RiskGuard:
                  "max_position_lots": self.max_position_lots})
 
         # --- per-symbol concentration (post-trade) -------------------- #
-        # Post-trade symbol exposure = existing + new trade notional.
-        new_notional = proposal.volume_lots * proposal.price
+        # Post-trade symbol exposure = existing + new trade. Prefer an
+        # explicit broker-dollar exposure when the caller supplies one.
+        if proposal.exposure_usd is not None:
+            if (not isinstance(proposal.exposure_usd, (int, float))
+                    or not (proposal.exposure_usd >= 0)
+                    or proposal.exposure_usd != proposal.exposure_usd):
+                return RiskCheckResult(False, "RISKGUARD_INVALID_EXPOSURE")
+            new_notional = float(proposal.exposure_usd)
+        else:
+            new_notional = proposal.volume_lots * proposal.price
         post_symbol_exposure = (portfolio.symbol_exposure(proposal.symbol)
                                 + new_notional)
         post_total_exposure = portfolio.total_exposure() + new_notional
