@@ -211,7 +211,7 @@ class TestCrm:
     def test_entitlement_required(self):
         crm = CrmService()
         crm.register_account(connection_id="c2", broker="fpmarkets",
-                             mt5_login=7412582, owner_id="owner2")
+                             mt5_login=9992582, owner_id="owner2")
         with pytest.raises(CrmError, match="ENITLEMENT_MISSING"):
             crm.request_on("c2", by="admin")
 
@@ -334,7 +334,7 @@ class TestExecution:
         res = gw.send_order(connection_id="c1",
                             candidate={"candidate_id": "x", "symbol": "GBPUSD.r",
                                        "direction": "BUY", "volume": 1.0},
-                            account={"mt5_login": 7412582}, broker="fpmarkets")
+                            account={"mt5_login": 9992582}, broker="fpmarkets")
         assert res["outcome"] in ("UNKNOWN", "ACK", "REJECTED")
 
 
@@ -372,7 +372,7 @@ class TestReconciliation:
         log = EventLog(os.path.join(DATA_ROOT, "t_unk_events.jsonl"))
         rm = ReceiptManager(log)
         rid = rm.record_unknown(
-            candidate_id="cand2", connection_id="conn2", mt5_login=7412582,
+            candidate_id="cand2", connection_id="conn2", mt5_login=9992582,
             symbol="GBPUSD.r", direction="SELL", volume=1.0)
         receipts = rm.list_receipts("conn2")
         assert receipts[0]["execution_state"] == "UNKNOWN"
