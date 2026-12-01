@@ -532,6 +532,35 @@ def _run_native_agentic_pass(
         result.candidates = candidates
         result.candidates_generated = len(candidates)
 
+    # --- p21: DIPBUY (US index mean reversion) runs IN PARALLEL with the above ---
+    from . import dipbuy as _db
+    _db_on = _db.enabled()
+    _db_shadow = _db.mode() != "enforce"
+    _db_ready, _db_not_ready = (True, "") if _db_shadow else _db.enforce_ready_full()
+    _db_syms = set(_db.symbols()) if _db_on else set()
+    if _db_on:
+        try:
+            _db_cands, _db_info = _db.dipbuy_candidates(adapter, native_specs or {})
+        except Exception as exc:  # noqa: BLE001 - fail closed: no DIPBUY candidates
+            _db_cands, _db_info = [], {"error": type(exc).__name__ + ":" + str(exc)[:160]}
+        for _x in _db_info.get("exits", []) or []:
+            log.append(make_event(
+                "agentic.dipbuy_exit", connection_id=connection_id, broker=broker,
+                symbol=_x.get("symbol"), order_request_id=_x.get("candidate_id"),
+                execution_state=("SHADOW_NOT_SENT" if _db_shadow else "CLOSE_NOT_AVAILABLE"),
+                reason_code="DIPBUY_EXIT_" + str(_x.get("reason")), payload=_x))
+        if _db_info.get("decision") != "OUTSIDE_1555_NY_WINDOW" or _db_cands:
+            log.append(make_event(
+                "agentic.dipbuy", connection_id=connection_id, broker=broker,
+                execution_state="EVALUATING",
+                reason_code="DIPBUY_" + ("SHADOW" if _db_shadow else "ENFORCE"),
+                payload=dict(_db_info, dipbuy_candidates=len(_db_cands),
+                             enforce_ready=_db_ready, enforce_block=_db_not_ready)))
+        if _db_cands:
+            candidates = list(candidates) + list(_db_cands)
+            result.candidates = candidates
+            result.candidates_generated = len(candidates)
+
     # --- Entry-quality gate (demo, opt-in via ABUTRON_ENTRY_QUALITY_GATE=1) ---
     import os as _eq_os
     _eq_gate = None
@@ -677,8 +706,21 @@ def _run_native_agentic_pass(
     for cand in candidates:
         _eq_floor = None
         _eq_info = None
+        _is_db_cand = _db_on and _db.is_db(cand)
+        if _is_db_cand and not _db_shadow and (not _db_ready or _eq_gate is None):
+            # p21: DIPBUY enforce needs a close path + own magic on the EA, and the account guards.
+            _why = _db_not_ready or "DIPBUY_GUARDS_UNAVAILABLE"
+            log.append(make_event(
+                "agentic.dipbuy_blocked", connection_id=connection_id, broker=broker,
+                symbol=cand.get("symbol"), order_request_id=cand.get("candidate_id"),
+                execution_state="HOLD", reason_code=_why,
+                payload={"symbol": cand.get("symbol"), "arm": cand.get("dipbuy_arm")}))
+            _db.drop_unsent(None, cand, _why)
+            continue
         # Watch-only symbols (phase 8, demo): scored and logged, never ordered.
-        if str(cand.get("symbol")) in _watch_only:
+        # p21: the watch-only list belongs to the other strategies; DIPBUY trades its own list.
+        if str(cand.get("symbol")) in _watch_only and not (
+                _is_db_cand and str(cand.get("symbol")) in _db_syms):
             log.append(make_event(
                 "agentic.watch_only_symbol", connection_id=connection_id,
                 broker=broker, symbol=cand.get("symbol"),
@@ -693,7 +735,8 @@ def _run_native_agentic_pass(
                     pass
             continue
         _is_tf_cand = _tf_on and cand.get("strategy") == "TREND_H4_V6"
-        if (not _is_tf_cand and _eq_gate is not None
+        _own_rules = _is_tf_cand or _is_db_cand
+        if (not _own_rules and _eq_gate is not None
                 and _eq_os.environ.get("ABUTRON_TREND_ALIGN", "0") == "1"):
             from .entry_quality_gate import mirror_candidate as _ta_mirror
             _ta = _eq_gate.trend_align(cand)
@@ -715,7 +758,7 @@ def _run_native_agentic_pass(
                     payload={"from": cand.get("direction"), "to": _ta.get("to"),
                              "trend": _ta.get("trend"), "htf_m15": _ta.get("htf_m15")}))
                 cand = _ta_mirror(cand, _ta["to"])
-        if not _is_tf_cand and _eq_os.environ.get("ABUTRON_VA_BIAS", "0") == "1":
+        if not _own_rules and _eq_os.environ.get("ABUTRON_VA_BIAS", "0") == "1":
             _va = (_eq_gate.va_bias(cand) if _eq_gate is not None
                    else {"action": "HOLD", "reason": "VA_BIAS_NO_GATE"})
             _va_payload = {k: _va.get(k) for k in ("side", "price", "bias", "VAH", "VAL", "POC",
@@ -744,6 +787,8 @@ def _run_native_agentic_pass(
                 _eq_info["htf_m15"] = (_eq_dec.htf.get("m15") or {}).get("state")
                 _eq_info["htf_h1_bias"] = _eq_dec.htf.get("h1_bias")
             if _eq_block:
+                if _is_db_cand:
+                    _db.drop_unsent(None, cand, "ENTRY_QUALITY_" + "+".join(_eq_dec.reasons))
                 result.dispatch_reason = "ENTRY_QUALITY_BLOCKED"
                 log.append(make_event(
                     "agentic.entry_quality_blocked", connection_id=connection_id,
@@ -768,7 +813,16 @@ def _run_native_agentic_pass(
             except ValueError:
                 _rf_flat = None
         _plan_cand = dict(cand)
-        if _rf_flat is not None:
+        _trade_cap = sizing_cap
+        _db_capped = False
+        if _is_db_cand:
+            # p21: DIPBUY sizes by its own rule (0.5 % per R; MR1 stop = 1.5R) but never above the
+            # effective per-trade cap every V9 demo order gets (CRM cap x ABUTRON_RISK_FRACTION_FLAT).
+            _trade_cap, _db_capped = _db.sizing_pct(cand, sizing_cap, _rf_flat)
+            _rf_flat = None
+            _rf_used = 1.0
+            _plan_cand["risk_fraction"] = 1.0
+        elif _rf_flat is not None:
             _plan_cand["risk_fraction"] = _rf_flat
             _rf_used = _rf_flat
         try:
@@ -777,10 +831,12 @@ def _run_native_agentic_pass(
                 equity_usd=float(account.get("equity", 0.0)),
                 owner_open_risk_usd=reserved_owner_risk_usd,
                 owner_equity_usd=float(owner_equity_usd),
-                per_trade_risk_pct=sizing_cap,
-                min_stop_distance=(None if _is_tf_cand else _eq_floor),
-                rr=(cand.get("rr") if _is_tf_cand else None))
+                per_trade_risk_pct=_trade_cap,
+                min_stop_distance=(None if _own_rules else _eq_floor),
+                rr=(cand.get("rr") if _own_rules else None))
         except (KeyError, ValueError, TypeError, NativeSizingError) as exc:
+            if _is_db_cand:
+                _db.drop_unsent(None, cand, "SIZING_" + type(exc).__name__)
             log.append(make_event(
                 "agentic.native_plan_rejected", connection_id=connection_id,
                 broker=broker, symbol=cand.get("symbol"),
@@ -820,6 +876,14 @@ def _run_native_agentic_pass(
             decision_audit["tf_mode"] = "shadow" if _tf_shadow else "enforce"
             decision_audit["tf_stop_dist"] = cand.get("stop_dist")
             decision_audit["tf_atr20_h4"] = cand.get("atr20_h4")
+        if _is_db_cand:
+            decision_audit["strategy"] = cand.get("strategy")
+            decision_audit["dipbuy_mode"] = "shadow" if _db_shadow else "enforce"
+            decision_audit["dipbuy_magic"] = cand.get("magic")
+            decision_audit["dipbuy_comment"] = cand.get("comment")
+            decision_audit["dipbuy_R_points"] = cand.get("R_points")
+            decision_audit["dipbuy_trade_cap"] = _trade_cap
+            decision_audit["dipbuy_capped_by_crm"] = _db_capped
         if _rf_flat is not None:
             decision_audit["risk_fraction_flat"] = _rf_flat
             decision_audit["model_risk_fraction"] = float(cand.get("risk_fraction", 0.0) or 0.0)
@@ -852,6 +916,23 @@ def _run_native_agentic_pass(
                          "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"],
                          "stop_risk_usd": plan["estimated_stop_risk_usd"],
                          "tf_stop_dist": cand.get("stop_dist"),
+                         "entry_quality": _eq_info}))
+            continue
+        if _is_db_cand and _db_shadow:
+            # Shadow: full gate + native sizing evaluated, nothing persisted/reserved/sent.
+            log.append(make_event(
+                "agentic.dipbuy_shadow", connection_id=connection_id,
+                broker=broker, symbol=cand.get("symbol"),
+                order_request_id=cand.get("candidate_id"),
+                execution_state="SHADOW_NOT_SENT",
+                reason_code="DIPBUY_" + str(cand.get("dipbuy_arm")) + "_SHADOW",
+                payload={"symbol": cand["symbol"], "direction": cand["direction"],
+                         "arm": cand.get("dipbuy_arm"), "magic": cand.get("magic"),
+                         "comment": cand.get("comment"),
+                         "volume": plan["volume"], "price": plan["price"],
+                         "stop_loss": plan["stop_loss"], "take_profit": plan["take_profit"],
+                         "stop_risk_usd": plan["estimated_stop_risk_usd"],
+                         "trade_cap": _trade_cap, "capped_by_crm": _db_capped,
                          "entry_quality": _eq_info}))
             continue
         if engine_db.add_candidate(row):
