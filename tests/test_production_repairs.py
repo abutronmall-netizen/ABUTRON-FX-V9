@@ -287,6 +287,11 @@ class _FakeDBDispatch:
             self._candidates[candidate_id]["execution_state"] = state
             self._candidates[candidate_id]["reason_code"] = reason
 
+    def set_candidate_states_batch(self, updates):
+        for u in updates:
+            self.set_candidate_state(u["candidate_id"], u["state"],
+                                     u.get("reason_code", ""))
+
     def add_receipt(self, r):
         rid = r.get("receipt_id", "")
         self._receipts[rid] = dict(r)

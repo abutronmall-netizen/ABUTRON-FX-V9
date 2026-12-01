@@ -90,11 +90,10 @@ class NativeDispatcher:
         if candidate_ids is not None:
             allowed = set(candidate_ids)
             eligible_ids = [cid for cid in eligible_ids if cid in allowed]
-        # Batch-load all candidates in one query instead of N individual
-        # session.get() calls (N+1 → 1).
-        candidates_by_id = db.engine_db.get_candidates_batch(eligible_ids)
-        candidates = [candidates_by_id[cid] for cid in eligible_ids
-                      if cid in candidates_by_id]
+        # Batch-load all candidates in one query instead of N per-ID loads.
+        candidates_map = db.engine_db.get_candidates_batch(eligible_ids)
+        candidates = [candidates_map[cid] for cid in eligible_ids
+                      if cid in candidates_map]
         results = {"connection_id": connection_id, "sent": 0,
                    "ack": 0, "unknown": 0, "rejected": 0,
                    "details": []}
@@ -131,12 +130,13 @@ class NativeDispatcher:
         from ..events import make_event
         allowed = set(candidate_ids) if candidate_ids is not None else None
         reserved_ids = self._reserved_candidate_ids(connection_id)
-        if allowed is not None:
-            reserved_ids = [cid for cid in reserved_ids if cid in allowed]
         # Batch-load all reserved candidates in one query.
-        cands_by_id = db.engine_db.get_candidates_batch(reserved_ids)
+        cands_map = db.engine_db.get_candidates_batch(reserved_ids)
+        updates: List[Dict[str, str]] = []
         for cid in reserved_ids:
-            cand = cands_by_id.get(cid)
+            if allowed is not None and cid not in allowed:
+                continue
+            cand = cands_map.get(cid)
             if cand is None:
                 continue
             if cand.get("execution_state") not in ("RESERVED", "SEND"):
@@ -144,10 +144,13 @@ class NativeDispatcher:
             state_machine.move(cid, "RESERVED", "RESERVED")
             state_machine.move(cid, "BLOCKED_INCOMPLETE_EXPOSURE",
                               "OWNER_EXPOSURE_UNVERIFIED")
-            db.engine_db.set_candidate_state(
-                cid, "BLOCKED_INCOMPLETE_EXPOSURE",
-                "OWNER_EXPOSURE_UNVERIFIED")
             blocked_ids.append(cid)
+            updates.append({"candidate_id": cid,
+                            "state": "BLOCKED_INCOMPLETE_EXPOSURE",
+                            "reason_code": "OWNER_EXPOSURE_UNVERIFIED"})
+        # Single commit for all blocked states.
+        if updates:
+            db.engine_db.set_candidate_states_batch(updates)
         self.log.append(make_event(
             "dispatch.blocked_incomplete_exposure",
             connection_id=connection_id, owner_id=owner_id,

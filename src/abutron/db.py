@@ -331,6 +331,8 @@ class EngineDB:
             conn.execute(text("PRAGMA cache_size=-65536"))  # 64 MB page cache
         self._session: Optional[Session] = None
         self._thread = threading.current_thread()
+        # Pending writes buffered for batch commit.
+        self._pending_adds: List[Any] = []
         with _lock:
             Base.metadata.create_all(self._engine)
             _migrate_columns(self._engine, "accounts", {
@@ -459,10 +461,76 @@ class EngineDB:
         stmt = stmt.order_by(CandidateRow.created_at.desc()).limit(limit)
         return [_row_dict(r) for r in self.session.scalars(stmt)]
 
+    def add_candidates_batch(self, cands: List[Dict[str, Any]]) -> List[str]:
+        """Insert multiple candidates in a single commit.
+
+        Returns the list of candidate_ids that were actually inserted
+        (skipping duplicates by replay_key). One commit for the whole
+        batch — critical for the per-tick hot path where multiple
+        symbols generate candidates simultaneously.
+        """
+        if not cands:
+            return []
+        with _lock:
+            s = self.session
+            inserted: List[str] = []
+            for cand in cands:
+                if s.scalar(select(CandidateRow).where(
+                        CandidateRow.replay_key == cand["replay_key"])):
+                    continue
+                s.add(CandidateRow(**cand))
+                inserted.append(cand.get("candidate_id", ""))
+            s.commit()
+            return inserted
+
+    def set_candidate_states_batch(self, updates: List[Dict[str, Any]]) -> None:
+        """Update multiple candidate states in a single commit.
+
+        Each entry: {"candidate_id": str, "state": str, "reason_code": str}.
+        One commit instead of N for the dispatcher's per-candidate updates.
+        """
+        if not updates:
+            return
+        with _lock:
+            s = self.session
+            for u in updates:
+                row = s.get(CandidateRow, u["candidate_id"])
+                if row:
+                    row.execution_state = u["state"]
+                    rc = u.get("reason_code", "")
+                    if rc:
+                        row.reason_code = rc
+            s.commit()
+
     def add_receipt(self, r: Dict[str, Any]) -> None:
         with _lock:
             self.session.add(OrderReceiptRow(**r))
             self.session.commit()
+
+    def add_receipts_batch(self, receipts: List[Dict[str, Any]]) -> None:
+        """Insert multiple receipts in a single commit."""
+        if not receipts:
+            return
+        with _lock:
+            s = self.session
+            for r in receipts:
+                s.add(OrderReceiptRow(**r))
+            s.commit()
+
+    def add_ledger(self, row: Dict[str, Any]) -> None:
+        with _lock:
+            self.session.add(LedgerRow(**row))
+            self.session.commit()
+
+    def add_ledger_batch(self, rows: List[Dict[str, Any]]) -> None:
+        """Insert multiple ledger rows in a single commit."""
+        if not rows:
+            return
+        with _lock:
+            s = self.session
+            for row in rows:
+                s.add(LedgerRow(**row))
+            s.commit()
 
     def update_receipt(self, receipt_id: str, **kw) -> None:
         with _lock:
@@ -527,43 +595,6 @@ class EngineDB:
             ctrl.activation_revision = revision
             ctrl.last_ack_at = ack_at
             self.session.commit()
-
-    def commit(self) -> None:
-        """Commit all pending writes. Call once at the end of a tick
-        when using the batch_* insert methods to avoid per-row commits."""
-        with _lock:
-            self.session.commit()
-
-    # -- batch inserts (defer commit to end-of-tick) -------------------
-    def add_candidates_batch(self, cands: List[Dict[str, Any]]) -> List[str]:
-        """Insert multiple candidates, skipping duplicate replay_keys.
-
-        Returns the list of candidate_ids that were actually inserted.
-        All inserts are staged in the session; call ``commit()`` once
-        after the batch to persist them with a single fsync (WAL mode).
-        """
-        inserted: List[str] = []
-        with _lock:
-            s = self.session
-            for cand in cands:
-                if s.scalar(select(CandidateRow).where(
-                        CandidateRow.replay_key == cand["replay_key"])):
-                    continue
-                s.add(CandidateRow(**cand))
-                inserted.append(cand.get("candidate_id", ""))
-        return inserted
-
-    def add_receipts_batch(self, receipts: List[Dict[str, Any]]) -> None:
-        """Stage multiple order receipts; call ``commit()`` to persist."""
-        with _lock:
-            for r in receipts:
-                self.session.add(OrderReceiptRow(**r))
-
-    def add_ledger_batch(self, rows: List[Dict[str, Any]]) -> None:
-        """Stage multiple ledger rows; call ``commit()`` to persist."""
-        with _lock:
-            for row in rows:
-                self.session.add(LedgerRow(**row))
 
     # -- broker link attempts (rate limiting) -------------------------
     def count_recent_link_attempts(self, owner_id: str,

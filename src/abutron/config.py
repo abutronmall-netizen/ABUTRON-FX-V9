@@ -64,6 +64,13 @@ BRAIN_MAX_UNCERTAINTY = float(os.getenv("ABUTRON_BRAIN_MAX_UNCERTAINTY", "1.0"))
 BRAIN_MAX_CONVICTION = float(os.getenv("ABUTRON_BRAIN_MAX_CONVICTION", "1.0"))
 BRAIN_SIZE_CAP = float(os.getenv("ABUTRON_BRAIN_SIZE_CAP", "1.0"))
 BRAIN_MC_SAMPLES = int(os.getenv("ABUTRON_BRAIN_MC_SAMPLES", "16"))
+# Monte-Carlo dropout for uncertainty estimation. In aggressive mode the
+# uncertainty is reported but never used as a gate (no abstention), so MC
+# is pure compute overhead. Set ABUTRON_BRAIN_MC_ENABLED=false to skip
+# MC entirely (mc_samples forced to 1) — decisions are identical, only
+# the reported uncertainty becomes less granular.
+BRAIN_MC_ENABLED = os.getenv("ABUTRON_BRAIN_MC_ENABLED", "true").lower() in (
+    "true", "1", "yes", "on")
 BRAIN_ENSEMBLE_SEED = int(os.getenv("ABUTRON_BRAIN_SEED", "0"))
 # The checked-in trained unified master brain is the default attachment.
 # Override with ABUTRON_BRAIN_DIR for a separately mounted checkpoint.

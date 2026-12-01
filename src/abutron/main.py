@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 import uvicorn
@@ -57,6 +58,14 @@ class ApexRuntime:
         self.reconciler.brain = self.apex.brain
         self._stop = threading.Event()
         self._manifest_cache: Optional[List[Dict[str, Any]]] = None
+        # Serializes brain access (online learning mutates weights). The
+        # feed-reading I/O still runs concurrently across accounts; only
+        # the brain decision pass is held under this lock.
+        self._brain_lock = threading.Lock()
+        # Concurrent account processing — one worker per account, capped
+        # to avoid oversubscription on the brain's CPU-bound compute.
+        self._executor = ThreadPoolExecutor(max_workers=8,
+                                            thread_name_prefix="apex-tick")
 
     def register_manager_handlers(self) -> None:
         def _status(req):
@@ -75,45 +84,43 @@ class ApexRuntime:
     def engine_tick(self) -> None:
         """One decision pass across all effective-ON accounts.
 
-        In production this reads native exports per account via the feed
-        readers. Here it drives the decision pipeline with whatever
-        candles the worker has staged; feeds with no fresh export simply
-        produce no candidates (a legitimate no-signal outcome).
+        Accounts are processed concurrently via a thread pool. Feed
+        reading (I/O-bound: glob + file scans) overlaps across accounts;
+        brain decision passes are serialized under ``_brain_lock`` since
+        online learning mutates shared neural-network weights.
 
-        Accounts are processed concurrently via a thread pool so that
-        I/O-bound feed reads (glob/CSV) and DB queries for one account
-        overlap with CPU-bound brain inference for another, instead of
-        serialising every account behind the slowest one.
+        Feeds with no fresh export simply produce no candidates (a
+        legitimate no-signal outcome).
         """
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-        accounts = [
-            a for a in engine_db.list_accounts()
-            if a["effective_on"] and a["desired_on"]
-        ]
+        accounts = [a for a in engine_db.list_accounts()
+                    if a.get("effective_on") and a.get("desired_on")]
         if not accounts:
             return
-        # Refresh the manifest cache once before fanning out.
-        if self._manifest_cache is None:
-            self._manifest_cache = build_instrument_manifest(
-                engine_db.list_accounts())
+        futures = {}
+        for acct in accounts:
+            conn = acct["connection_id"]
+            fut = self._executor.submit(self._run_account_tick_safe, acct)
+            futures[fut] = (conn, acct.get("broker", ""))
+        for fut in futures:
+            conn, broker = futures[fut]
+            try:
+                fut.result()
+            except Exception as e:  # never let one account kill the loop
+                self.log.append(_safe_event(
+                    "engine.tick_error", connection_id=conn,
+                    broker=broker, execution_state="UNKNOWN",
+                    reason_code=f"TICK_ERROR:{type(e).__name__}"))
 
-        max_workers = max(1, min(8, len(accounts)))
-        with ThreadPoolExecutor(max_workers=max_workers,
-                                 thread_name_prefix="engine-tick") as pool:
-            futures = {}
-            for acct in accounts:
-                fut = pool.submit(self._run_account_tick, acct)
-                futures[fut] = acct
-            for fut in as_completed(futures):
-                acct = futures[fut]
-                conn = acct["connection_id"]
-                try:
-                    fut.result()
-                except Exception as e:  # never let one account kill the loop
-                    self.log.append(_safe_event(
-                        "engine.tick_error", connection_id=conn,
-                        broker=acct["broker"], execution_state="UNKNOWN",
-                        reason_code=f"TICK_ERROR:{type(e).__name__}"))
+    def _run_account_tick_safe(self, acct: dict) -> None:
+        """Wrapper that catches exceptions so one account can't kill the pool."""
+        conn = acct.get("connection_id", "")
+        try:
+            self._run_account_tick(acct)
+        except Exception as e:
+            self.log.append(_safe_event(
+                "engine.tick_error", connection_id=conn,
+                broker=acct.get("broker", ""), execution_state="UNKNOWN",
+                reason_code=f"TICK_ERROR:{type(e).__name__}"))
 
     def _run_account_tick(self, acct: dict) -> None:
         # The worker stages native exports; feed readers ingest them.
@@ -136,74 +143,71 @@ class ApexRuntime:
         from .analytics.footprint import build_footprint
 
         equity = float(acct.get("equity", acct.get("balance", 0.0)) or 0.0)
-        for c in result.candles:
-            if not c.closed:
-                continue
-            candle = {
-                "symbol": c.symbol,
-                "open_time": c.open_time,
-                "close_time": c.close_time,
-                "close_time_epoch": _to_epoch(c.close_time),
-                "open": c.open, "high": c.high, "low": c.low,
-                "close": c.close, "volume": c.volume,
-            }
-            # Overlay context (optional; APEX runs regardless)
-            of_features = None
-            fp_features = None
-            of_snap = orderflow_engine.latest(c.symbol)
-            if of_snap is not None:
-                of_features = dict(of_snap.features)
-                if of_snap.trades:
-                    fp = build_footprint(c.symbol, of_snap.trades,
-                                         c.tick_size or 0.0001)
-                    fp_features = dict(fp.features)
+        closed_candles = [c for c in result.candles if c.closed]
+        if not closed_candles:
+            return
 
-            ready = self.apex.process_candle(
-                connection_id=acct["connection_id"], account=acct,
-                candle=candle, manifest=manifest,
-                orderflow_features=of_features,
-                footprint_features=fp_features, equity=equity,
-                native_geometry=_native_geometry_for(acct, c),
-                gate_overrides=_gate_overrides_for(acct, self.writer_gateway))
+        # Serialize brain access: online learning mutates shared weights.
+        with self._brain_lock:
+            for c in closed_candles:
+                candle = {
+                    "symbol": c.symbol,
+                    "open_time": c.open_time,
+                    "close_time": c.close_time,
+                    "close_time_epoch": _to_epoch(c.close_time),
+                    "open": c.open, "high": c.high, "low": c.low,
+                    "close": c.close, "volume": c.volume,
+                }
+                # Overlay context (optional; APEX runs regardless)
+                of_features = None
+                fp_features = None
+                of_snap = orderflow_engine.latest(c.symbol)
+                if of_snap is not None:
+                    of_features = dict(of_snap.features)
+                    if of_snap.trades:
+                        fp = build_footprint(c.symbol, of_snap.trades,
+                                             c.tick_size or 0.0001)
+                        fp_features = dict(fp.features)
 
-            if ready["status"] == "READY" and ready["candidate"]:
-                stored = self.apex.store_ready_candidate(
+                ready = self.apex.process_candle(
                     connection_id=acct["connection_id"], account=acct,
-                    ready=ready, candle=candle)
-                if stored:
-                    # Dispatch the reserved candidate through the single writer.
-                    self.dispatcher.dispatch_account(acct["connection_id"])
+                    candle=candle, manifest=manifest,
+                    orderflow_features=of_features,
+                    footprint_features=fp_features, equity=equity,
+                    native_geometry=_native_geometry_for(acct, c),
+                    gate_overrides=_gate_overrides_for(acct, self.writer_gateway))
+
+                if ready["status"] == "READY" and ready["candidate"]:
+                    stored = self.apex.store_ready_candidate(
+                        connection_id=acct["connection_id"], account=acct,
+                        ready=ready, candle=candle)
+                    if stored:
+                        # Dispatch the reserved candidate through the single writer.
+                        self.dispatcher.dispatch_account(
+                            acct["connection_id"])
 
     def dispatch_loop(self) -> None:
         """Dispatch any RESERVED candidates every tick.
 
-        Accounts are dispatched concurrently so that broker gateway
-        calls (which may involve Wine/subprocess I/O) for one account
-        overlap with DB reads for another.
+        Accounts are dispatched concurrently — the dispatcher's per-account
+        writer lock and the DB's global write lock already serialize the
+        actual order sends and DB commits, so parallel dispatch is safe.
         """
-        from concurrent.futures import ThreadPoolExecutor, as_completed
         while not self._stop.is_set():
             try:
-                accounts = [
-                    a for a in engine_db.list_accounts()
-                    if a["effective_on"] and a["desired_on"]
+                accounts = [a for a in engine_db.list_accounts()
+                            if a.get("effective_on") and a.get("desired_on")]
+                futures = [
+                    self._executor.submit(
+                        self.dispatcher.dispatch_account,
+                        a["connection_id"])
+                    for a in accounts
                 ]
-                if accounts:
-                    max_workers = max(1, min(8, len(accounts)))
-                    with ThreadPoolExecutor(
-                            max_workers=max_workers,
-                            thread_name_prefix="dispatch") as pool:
-                        futures = {}
-                        for acct in accounts:
-                            fut = pool.submit(
-                                self.dispatcher.dispatch_account,
-                                acct["connection_id"])
-                            futures[fut] = acct["connection_id"]
-                        for fut in as_completed(futures):
-                            try:
-                                fut.result()
-                            except Exception:
-                                pass
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
             except Exception:
                 pass
             self._stop.wait(ENGINE_TICK_SECONDS)
@@ -224,6 +228,11 @@ class ApexRuntime:
         app = create_app(self.log)
         uvicorn.run(app, host=PORTAL_HOST, port=PORTAL_PORT,
                     log_level="info")
+
+    def shutdown(self) -> None:
+        """Stop the tick loop and shut down the thread pool."""
+        self._stop.set()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     def engine_tick_loop(self) -> None:
         while not self._stop.is_set():

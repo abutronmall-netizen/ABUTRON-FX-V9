@@ -420,6 +420,7 @@ def _atr_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
 
 def _adx_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
                 tr: np.ndarray, period: int = 14) -> np.ndarray:
+    """ADX via pure-Python list loop (avoids numpy scalar boxing)."""
     n = len(c)
     dx = np.zeros(n, dtype=float)
     if n <= period + 1:
@@ -429,13 +430,17 @@ def _adx_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
     plus = np.where((pdm > mdm) & (pdm > 0), pdm, 0.0)
     minus = np.where((mdm > pdm) & (mdm > 0), mdm, 0.0)
     alpha = 1.0 / period
+    _lfilter = None
     try:
-        from scipy.signal import lfilter
+        from scipy.signal import lfilter as _lfilter
+    except ImportError:
+        pass
+    if _lfilter is not None:
         # Wilder-smooth TR, plus-DM, and minus-DM with one IIR filter
         # each. The SMA seed region is overwritten to match the original.
-        str_s = lfilter([alpha], [1.0, -(1.0 - alpha)], tr[1:])
-        sp_s = lfilter([alpha], [1.0, -(1.0 - alpha)], plus)
-        sm_s = lfilter([alpha], [1.0, -(1.0 - alpha)], minus)
+        str_s = _lfilter([alpha], [1.0, -(1.0 - alpha)], tr[1:])
+        sp_s = _lfilter([alpha], [1.0, -(1.0 - alpha)], plus)
+        sm_s = _lfilter([alpha], [1.0, -(1.0 - alpha)], minus)
         # Override seed region with SMA initial values
         str_s[:period] = float(np.mean(tr[1:period + 1]))
         sp_s[:period] = float(np.mean(plus[:period]))
@@ -443,7 +448,7 @@ def _adx_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
         pdi = 100.0 * sp_s / (str_s + 1e-12)
         mdi = 100.0 * sm_s / (str_s + 1e-12)
         dx[1:] = 100.0 * np.abs(pdi - mdi) / (pdi + mdi + 1e-12)
-    except ImportError:
+    else:
         str_ = float(np.mean(tr[1:period + 1]))
         sp = float(np.mean(plus[:period]))
         sm = float(np.mean(minus[:period]))
@@ -458,12 +463,12 @@ def _adx_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
     if n >= period * 2:
         adx[period * 2 - 1] = float(np.mean(dx[period:period * 2]))
         # ADX is an EMA of DX — same IIR form, vectorised.
-        try:
-            tail = lfilter([alpha], [1.0, -(1.0 - alpha)],
-                           dx[period * 2 - 1:])
+        if _lfilter is not None:
+            tail = _lfilter([alpha], [1.0, -(1.0 - alpha)],
+                            dx[period * 2 - 1:])
             tail[0] = adx[period * 2 - 1]
             adx[period * 2 - 1:] = tail
-        except ImportError:
+        else:
             for i in range(period * 2, n):
                 adx[i] = alpha * dx[i] + (1.0 - alpha) * adx[i - 1]
     return adx
