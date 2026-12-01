@@ -19,6 +19,88 @@ from ..config import BRAIN_MODEL_DIR, BRAIN_MC_SAMPLES
 from .interfaces import AgentContext, Direction, Signal
 
 
+
+def select_verified_demo_owner_model(
+    *, owner_id: str, baseline_path: str,
+    models_root: str = "/var/lib/abutron-v9-eight-account-learning/active-owner-models",
+):
+    """Choose the latest owner-specific, broker-trained V9 DEMO model.
+
+    A verified owner and SHA-pinned checkpoint can replace the original
+    immutable model per decision cycle. Corrupt, incomplete, foreign or
+    missing training state falls back to the existing production brain.
+    Does not change trading permissions, account risk, or LIVE models.
+    """
+    import hashlib
+    import json
+    import math
+    import os
+    from pathlib import Path
+    import stat
+    baseline = Path(baseline_path)
+    digest = hashlib.sha256(baseline.read_bytes()).hexdigest()
+    if not isinstance(owner_id, str) or not owner_id:
+        return baseline, digest, "PINNED_PRODUCTION_OWNER_UNAVAILABLE"
+    owner_hash = hashlib.sha256(owner_id.encode("utf-8")).hexdigest()
+    root = Path(models_root)
+    directory = root / owner_hash
+    latest = directory / "latest.json"
+    if not latest.exists():
+        return baseline, digest, "PINNED_PRODUCTION_NO_OWNER_MODEL"
+    try:
+        for folder in (root, directory):
+            st = folder.lstat()
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid != 0
+                    or stat.S_IMODE(st.st_mode) != 0o700):
+                raise ValueError("MODEL_DIRECTORY_NOT_PRIVATE")
+        st = latest.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0
+                or st.st_nlink != 1 or st.st_mode & 0o077
+                or st.st_size > 1_000_000):
+            raise ValueError("MODEL_MANIFEST_UNTRUSTED")
+        m = json.loads(latest.read_bytes())
+        if (m.get("schema") != "abutron.v9.active_owner.continuous.demo.v1"
+                or m.get("mode") != "DEMO_ONLY"
+                or m.get("owner_hash") != owner_hash
+                or m.get("active_baseline_sha256") != digest
+                or m.get("model_available_for_demo") is not True
+                or m.get("broker_orders_sent") != 0
+                or m.get("live_execution_changed") is not False):
+            raise ValueError("OWNER_MODEL_MANIFEST_WRONG_SCOPE")
+        model = Path(m["model_path"])
+        if (not model.is_relative_to(directory / "runs")
+                or model.name != "nexus_brain.json"
+                or model.parent.name != "model"):
+            raise ValueError("OWNER_MODEL_PATH_OUTSIDE_OWNER_DIR")
+        st = model.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0
+                or st.st_nlink != 1 or st.st_mode & 0o077
+                or st.st_size < 10_000 or st.st_size > 5_000_000):
+            raise ValueError("OWNER_MODEL_CHECKPOINT_UNTRUSTED")
+        raw = model.read_bytes()
+        model_sha = hashlib.sha256(raw).hexdigest()
+        if model_sha != m.get("model_sha256"):
+            raise ValueError("OWNER_MODEL_SHA_MISMATCH")
+        payload = json.loads(raw)
+        reference = json.loads(baseline.read_bytes())
+        if (payload.get("unified") is not True
+                or payload.get("n_features") != 49
+                or payload.get("symbol_ids") != reference.get("symbol_ids")
+                or payload.get("feature_version") != reference.get("feature_version")
+                or payload.get("signal_data_version") != reference.get("signal_data_version")
+                or not isinstance(payload.get("members"), list)
+                or len(payload["members"]) != 3
+                or not isinstance(payload.get("online"), dict)
+                or payload["online"].get("updates") != m.get("online_updates")
+                or type(m.get("trained_total")) is not int
+                or m["trained_total"] < 1
+                or len(m.get("trained_trade_fingerprints", {})) != m["trained_total"]):
+            raise ValueError("OWNER_MODEL_INFERENCE_SCHEMA_INVALID")
+        return model, model_sha, "OWNER_NATIVE_CLOSED_TRADE_BRAIN"
+    except (OSError, TypeError, ValueError, KeyError, UnicodeError):
+        return baseline, digest, "PINNED_PRODUCTION_OWNER_MODEL_UNVERIFIED"
+
+
 class BrainSubstrate:
     """Loads and serves V9 brain predictions as ``Signal`` objects."""
 
@@ -126,12 +208,24 @@ class BrainSubstrate:
         # UnifiedBrain has a high-level ``decide``; NexusBrain has
         # ``predict``. Prefer ``decide`` when present.
         if hasattr(brain, "decide"):
-            proposal = brain.decide(
-                symbol=context.symbol,
-                closes=closes, highs=highs, lows=lows,
-                orderflow=context.orderflow or None,
-                footprint=context.footprint or None,
-            )
+            canonical = context.extras.get("native_causal_market_features")
+            if canonical is not None and hasattr(brain, "symbol_ids"):
+                from ..brain.signals import SIGNAL_DATA_VERSION
+                if context.extras.get("native_causal_signal_version") != SIGNAL_DATA_VERSION:
+                    raise ValueError("NATIVE_CANONICAL_SIGNAL_VERSION_MISMATCH")
+                proposal = brain.decide(
+                    symbol=context.symbol,
+                    closes=closes, highs=highs, lows=lows,
+                    regime=context.extras["native_causal_market_regime"],
+                    market_features=canonical,
+                )
+            else:
+                proposal = brain.decide(
+                    symbol=context.symbol,
+                    closes=closes, highs=highs, lows=lows,
+                    orderflow=context.orderflow or None,
+                    footprint=context.footprint or None,
+                )
         else:
             import numpy as np
             x = np.asarray([features], dtype=float)
@@ -146,6 +240,12 @@ class BrainSubstrate:
                               features: List[float]) -> Signal:
         direction = Direction.from_str(str(getattr(proposal, "direction",
                                                     "HOLD")))
+        demo_v50_repair = (
+            context.symbol == "Volatility 50 Index.0"
+            and __import__("os").environ.get("ABUTRON_V50_DEMO_ENTRY_REPAIR") == "1"
+            and __import__("os").environ.get("ABUTRON_DERIV_PROJECT_MARKET") == "1"
+            and __import__("os").environ.get("ABUTRON_LIVE_TRADING_ENABLED", "").lower() == "false"
+        )
         return Signal(
             symbol=context.symbol,
             direction=direction,
@@ -154,9 +254,13 @@ class BrainSubstrate:
             uncertainty=float(getattr(proposal, "uncertainty", 0.0)),
             position_size=float(getattr(proposal, "position_size", 0.0)),
             regime=str(getattr(proposal, "regime", "")),
-            features=list(features),
-            brain_source="nexus_unified",
-            reasons=["brain_proposal"],
+            # Preserve exactly the 49 features consumed by the brain.
+            # Previously this field contained a distinct six-item heuristic.
+            features=list(getattr(proposal, "features", None) or features),
+            brain_source=("nexus_unified_v50_demo_entry_debias49"
+                          if demo_v50_repair else "nexus_unified"),
+            reasons=(["brain_proposal", "v50_demo_entry_debias49"]
+                     if demo_v50_repair else ["brain_proposal"]),
         )
 
     def _features_from_context(self, context: AgentContext) -> List[float]:

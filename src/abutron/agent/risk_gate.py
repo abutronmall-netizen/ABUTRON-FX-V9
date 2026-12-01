@@ -21,7 +21,10 @@ never be talked out of a rejection.
 """
 from __future__ import annotations
 
+import math
+import os
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
 
 from ..config import (
@@ -69,10 +72,23 @@ class RiskGate:
     def _try_load_guard(self) -> None:
         try:
             from ..risk.riskguard import RiskGuard
-            self._guard = RiskGuard()
+            if _broker_dollar_risk_enabled():
+                # Same limits as native sizing: 0.20% * 0.75 per trade,
+                # portfolio/concentration cap in broker dollars.
+                self._guard = RiskGuard(
+                    max_risk_per_trade_pct=self._per_trade_cap_pct(),
+                    max_concentration_pct=self.portfolio_cap_pct,
+                    max_total_exposure_pct=self.portfolio_cap_pct,
+                )
+            else:
+                self._guard = RiskGuard()
             self._guard_available = True
         except Exception:  # noqa: BLE001 - gate still enforces invariants
             self._guard_available = False
+
+    def _per_trade_cap_pct(self) -> float:
+        """Per-trade cap as a fraction of equity (0.20% * risk-fraction)."""
+        return self.per_trade_pct * _risk_fraction_flat(default=1.0)
 
     @property
     def guard_available(self) -> bool:
@@ -106,6 +122,13 @@ class RiskGate:
         rr = self._check_reward_risk(action)
         if not rr.approved:
             return rr
+
+        # 2b. Broker-dollar risk/exposure (OrderCalcProfit). Fail closed
+        #     when the values cannot be produced from native sizing.
+        if _broker_dollar_risk_enabled():
+            attached = self._attach_broker_dollars(action, context, portfolio)
+            if attached is not None:
+                return attached
 
         # 3. Delegate to the V9 RiskGuard when available (portfolio,
         #    concentration, per-trade cap, exposure).
@@ -177,10 +200,17 @@ class RiskGate:
         """
         equity = float(portfolio.get("equity", 0.0))
         if equity > 0:
-            max_risk_usd = equity * self.per_trade_pct
-            # Estimate stop risk from price geometry * quantity. We use the
-            # reported stop_risk_usd if present, else approximate.
+            cap_pct = (self._per_trade_cap_pct()
+                       if _broker_dollar_risk_enabled() else self.per_trade_pct)
+            max_risk_usd = equity * cap_pct
+            # Broker-dollar mode requires the OrderCalcProfit figure; the
+            # geometry*quantity fallback is only for the legacy path.
             stop_risk = float(action.payload.get("stop_risk_usd", 0.0))
+            if _broker_dollar_risk_enabled() and not (
+                    math.isfinite(stop_risk) and stop_risk > 0):
+                return GateResult(
+                    Verdict.REJECT, "BROKER_DOLLAR_RISK_MISSING",
+                    {"stop_risk_usd": stop_risk})
             if stop_risk <= 0 and action.stop_loss > 0:
                 risk_per_unit = abs(action.price - action.stop_loss)
                 stop_risk = risk_per_unit * action.quantity
@@ -214,16 +244,110 @@ class RiskGate:
         # price/stop geometry * quantity when not supplied.
         stop_risk = float(action.payload.get("stop_risk_usd", 0.0))
         if stop_risk <= 0 and action.stop_loss > 0 and action.price > 0:
+            if _broker_dollar_risk_enabled():
+                raise ValueError("BROKER_DOLLAR_RISK_MISSING")
             stop_risk = abs(action.price - action.stop_loss) * action.quantity
+        volume = action.payload.get("broker_volume", action.quantity)
+        exposure = action.payload.get("broker_exposure_usd")
+        if _broker_dollar_risk_enabled():
+            if exposure is None or not (math.isfinite(float(exposure)) and float(exposure) >= 0):
+                raise ValueError("BROKER_DOLLAR_EXPOSURE_MISSING")
+            exposure = float(exposure)
+        else:
+            exposure = None if exposure is None else float(exposure)
         return TradeProposal(
             symbol=action.symbol,
             direction=action.direction.value,
-            volume_lots=float(action.quantity),
+            volume_lots=float(volume),
             price=float(action.price),
             stop_loss=float(action.stop_loss),
             take_profit=float(action.take_profit),
             stop_risk_usd=stop_risk,
+            exposure_usd=exposure,
         )
+
+    def _attach_broker_dollars(self, action: AgentAction,
+                               context: AgentContext,
+                               portfolio: Dict[str, Any]) -> Optional[GateResult]:
+        """Size the action with OrderCalcProfit and stamp dollar figures.
+
+        Returns a REJECT GateResult on failure; None when the payload is
+        complete and the RiskGuard can run on broker dollars.
+        """
+        extras = context.extras or {}
+        specs = extras.get("native_specs") or {}
+        spec = specs.get(action.symbol)
+        if os.environ.get("ABUTRON_BROKER_QUOTE_REFRESH", "1") == "1":
+            fresh = _refresh_native_spec(action.symbol, extras)
+            if fresh is not None:
+                spec = fresh
+        if not isinstance(spec, dict) or not spec:
+            return GateResult(Verdict.REJECT, "BROKER_DOLLAR_SPEC_MISSING",
+                              {"symbol": action.symbol})
+        equity = float(portfolio.get("equity", 0.0) or 0.0)
+        if not (math.isfinite(equity) and equity > 0):
+            return GateResult(Verdict.REJECT, "BROKER_DOLLAR_EQUITY_MISSING")
+        owner_eq = extras.get("owner_equity_usd")
+        if owner_eq is None:
+            owner_eq = portfolio.get("owner_equity_usd", equity)
+        try:
+            owner_eq = float(owner_eq)
+        except (TypeError, ValueError):
+            return GateResult(Verdict.REJECT, "BROKER_DOLLAR_OWNER_EQUITY_INVALID")
+        try:
+            from ..execution.native_agentic_sizing import (
+                NativeSizingError, plan_native_agentic_order)
+            per_trade = float(extras.get("per_trade_risk_pct") or self.per_trade_pct)
+            risk_share = _risk_fraction_flat(default=None)
+            if risk_share is None:
+                risk_share = float(action.payload.get("risk_fraction")
+                                   or extras.get("risk_fraction") or 1.0)
+            if not (0.0 < risk_share <= 1.0):
+                return GateResult(Verdict.REJECT, "BROKER_DOLLAR_RISK_FRACTION_INVALID",
+                                  {"risk_fraction": risk_share})
+            used = float(portfolio.get("risk_used_usd", 0.0) or 0.0)
+            trade = SimpleNamespace(
+                symbol=action.symbol,
+                direction=action.direction.value,
+                price=action.price,
+                stop_loss=action.stop_loss,
+                risk_fraction=risk_share,
+            )
+            plan = plan_native_agentic_order(
+                trade, spec,
+                equity_usd=equity,
+                owner_open_risk_usd=used,
+                owner_equity_usd=owner_eq,
+                per_trade_risk_pct=per_trade,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            reason = str(exc) or type(exc).__name__
+            # Keep the well-known minimum-lot fail-closed reason intact.
+            if "BROKER_MINIMUM_LOT_EXCEEDS_ACCOUNT_RISK" in reason:
+                code = "BROKER_MINIMUM_LOT_EXCEEDS_ACCOUNT_RISK"
+            else:
+                code = "BROKER_DOLLAR_SIZING_FAILED:" + reason
+            return GateResult(Verdict.REJECT, code,
+                              {"error": type(exc).__name__, "reason": reason})
+        stop_risk = float(plan.get("estimated_stop_risk_usd") or 0.0)
+        volume = float(plan.get("volume") or 0.0)
+        if not (math.isfinite(stop_risk) and stop_risk > 0
+                and math.isfinite(volume) and volume > 0):
+            return GateResult(Verdict.REJECT, "BROKER_DOLLAR_RISK_MISSING",
+                              {"plan": {k: plan.get(k) for k in
+                                        ("volume", "estimated_stop_risk_usd")}})
+        # Dollar exposure for concentration / portfolio is the same
+        # OrderCalcProfit stop-risk (not lots*price, which is not USD
+        # across FX, gold, crypto and index CFDs).
+        action.payload["stop_risk_usd"] = stop_risk
+        action.payload["broker_exposure_usd"] = stop_risk
+        action.payload["broker_volume"] = volume
+        action.payload["broker_notional_usd"] = round(
+            volume * float(plan.get("price") or action.price), 2)
+        action.payload["broker_stop_loss"] = plan.get("stop_loss")
+        action.payload["broker_take_profit"] = plan.get("take_profit")
+        action.payload["max_per_trade_risk_usd"] = plan.get("max_per_trade_risk_usd")
+        return None
 
     def _to_portfolio_state(self, portfolio: Dict[str, Any]) -> Any:
         from ..risk.riskguard import PortfolioState
@@ -235,3 +359,49 @@ class RiskGate:
             risk_used_usd=float(portfolio.get("risk_used_usd", 0.0)),
             exposure_by_symbol=dict(exposures),
         )
+
+
+def _broker_dollar_risk_enabled() -> bool:
+    return os.environ.get("ABUTRON_BROKER_DOLLAR_RISK", "0") == "1"
+
+
+def _risk_fraction_flat(default: Optional[float] = 1.0) -> Optional[float]:
+    raw = os.environ.get("ABUTRON_RISK_FRACTION_FLAT", "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not (0.0 < value <= 1.0):
+        return default
+    return value
+
+
+def _refresh_native_spec(symbol: str, extras: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Re-read the native cost/quote snapshot immediately before sizing.
+
+    Cuts BROKER_QUOTE_NOT_CURRENT when the cycle thought for longer than the
+    intra-snapshot tick lag. Fail soft: return None and keep the existing spec.
+    """
+    feed = extras.get("feed_files")
+    target = extras.get("cost_report_path")
+    cid = extras.get("connection_id")
+    suffix = extras.get("account_suffix")
+    crm_db = extras.get("crm_db") or "/var/lib/apex-signup/accounts.sqlite3"
+    if not (feed and target and cid and suffix):
+        return None
+    try:
+        from ..feeds.fp_native_cost import refresh_fp_v9_cost_report
+        from .production_fp_demo import _sizing_specs
+        report = refresh_fp_v9_cost_report(
+            feed_files=feed, crm_db=crm_db,
+            connection_id=str(cid), expected_suffix=str(suffix),
+            target=target, allow_verified_subset=True)
+        specs = _sizing_specs(report)
+        fresh = specs.get(symbol)
+        if isinstance(fresh, dict) and fresh.get("bid") and fresh.get("ask"):
+            return fresh
+    except Exception:  # noqa: BLE001 - keep the already-validated cycle spec
+        return None
+    return None

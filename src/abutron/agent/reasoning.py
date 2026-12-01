@@ -20,6 +20,10 @@ agnostic to which backend produced it.
 """
 from __future__ import annotations
 
+import json
+import math
+import os
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, Optional
 
@@ -105,6 +109,9 @@ class RuleReasoningBackend(ReasoningBackend):
         # Uncertainty veto: if the ensemble is maximally uncertain, hold
         # rather than act on noise. Threshold is deliberately conservative
         # and configurable via the signal's reported uncertainty.
+        floor = edge_floor_for(context.symbol)
+        _log_edge(context, direction, conviction, confidence, uncertainty,
+                  confidence * conviction, floor)
         if uncertainty >= 0.95:
             considerations.append("uncertainty_veto")
             return {
@@ -120,13 +127,14 @@ class RuleReasoningBackend(ReasoningBackend):
         # Confidence floor: act only if the model is at least somewhat
         # confident AND conviction is non-trivial.
         effective_conf = confidence * conviction
-        if effective_conf < 0.20:
+        if effective_conf < floor:
             considerations.append("low_edge_hold")
             return {
                 "signal": Direction.HOLD,
                 "confidence": effective_conf,
                 "narrative": (
-                    f"Combined edge {effective_conf:.3f} below floor; "
+                    f"Combined edge {effective_conf:.3f} below floor "
+                    f"{floor:.3f}; "
                     f"holding."),
                 "considerations": considerations,
                 "backend": self.name,
@@ -319,3 +327,67 @@ def _as_float(value: Any, default: float = 0.0) -> float:
     except (TypeError, ValueError):
         return default
     return v if v == v else default  # NaN guard
+
+
+# ---------------------------------------------------------------------- #
+# Low-edge floor calibration (owner-approved phase 6)
+# ---------------------------------------------------------------------- #
+DEFAULT_EDGE_FLOOR = 0.20
+# Never calibrate below this: a floor of 0 would turn every brain tick
+# into a candidate. Upper clamp keeps a typo from silencing a symbol.
+EDGE_FLOOR_MIN = 0.10
+EDGE_FLOOR_MAX = 0.60
+
+
+def _clamp_floor(value: Any) -> Optional[float]:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v):
+        return None
+    return min(EDGE_FLOOR_MAX, max(EDGE_FLOOR_MIN, v))
+
+
+def edge_floor_for(symbol: str) -> float:
+    """Effective-confidence floor for ``symbol``.
+
+    ``ABUTRON_EDGE_FLOOR`` sets the default (unset -> 0.20, unchanged
+    behaviour); ``ABUTRON_EDGE_FLOOR_BY_SYMBOL`` = ``SYM=0.15,SYM2=0.18``
+    overrides per broker symbol. Values are clamped to [0.10, 0.60].
+    """
+    floor = _clamp_floor(os.environ.get("ABUTRON_EDGE_FLOOR", "")) \
+        if os.environ.get("ABUTRON_EDGE_FLOOR") else DEFAULT_EDGE_FLOOR
+    if floor is None:
+        floor = DEFAULT_EDGE_FLOOR
+    spec = os.environ.get("ABUTRON_EDGE_FLOOR_BY_SYMBOL", "")
+    for item in spec.split(","):
+        if "=" not in item:
+            continue
+        key, val = item.split("=", 1)
+        if key.strip() == symbol:
+            v = _clamp_floor(val.strip())
+            if v is not None:
+                floor = v
+    return floor
+
+
+def _log_edge(context: AgentContext, direction: Direction, conviction: float,
+              confidence: float, uncertainty: float, eff: float,
+              floor: float) -> None:
+    """Append the per-symbol effective-confidence sample (best effort)."""
+    path = os.environ.get("ABUTRON_EDGE_LOG_PATH", "")
+    if not path:
+        return
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > 20_000_000:
+            os.replace(path, path + ".1")
+        rec = {"ts": round(time.time(), 3), "symbol": context.symbol,
+               "bar_close": context.bar_close, "dir": direction.value,
+               "conv": round(conviction, 5), "conf": round(confidence, 5),
+               "unc": round(uncertainty, 5), "eff": round(eff, 5),
+               "floor": floor, "pass": bool(eff >= floor and uncertainty < 0.95)}
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    except Exception:  # noqa: BLE001 - logging must never affect decisions
+        return
