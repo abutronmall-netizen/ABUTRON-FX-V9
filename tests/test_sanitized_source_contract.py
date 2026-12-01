@@ -35,7 +35,7 @@ CONNECTION_ID_PATTERN = re.compile(r'"[a-f0-9]{32}"')
 
 # Broker login numbers (5-12 digits) that are hardcoded as literals,
 # not as environment variables or CRM lookups.
-# We look for patterns like "7410512" (quoted or bare 7+ digit numbers).
+# We look for patterns like "9990512" (quoted or bare 7+ digit numbers).
 BROKER_LOGIN_PATTERN = re.compile(r'(?<![\w."])\d{7,12}(?![\w.])')
 
 # Private key / API credential signatures
