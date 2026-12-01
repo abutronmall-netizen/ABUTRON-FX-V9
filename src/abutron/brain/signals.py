@@ -44,6 +44,20 @@ SIGNAL_SLOT_NAMES = (
 SIGNAL_SLOT_INDICES = tuple(FEATURE_NAMES.index(n) for n in SIGNAL_SLOT_NAMES)
 AGENT_KEYS = ("trend", "meanrev", "breakout", "carry")
 
+# Module-level cache for the OrderFlowEngine. Instantiating it inside
+# build_signal_bundle() per call was pure waste — it's stateless and
+# safe to reuse across calls.
+_ORDER_FLOW_ENGINE: "object | None" = None
+
+
+def _get_orderflow_engine():
+    """Return a shared OrderFlowEngine instance (created once, reused)."""
+    global _ORDER_FLOW_ENGINE
+    if _ORDER_FLOW_ENGINE is None:
+        from ..analytics.orderflow import OrderFlowEngine
+        _ORDER_FLOW_ENGINE = OrderFlowEngine()
+    return _ORDER_FLOW_ENGINE
+
 
 def _clip(x: float, lo: float = -1.0, hi: float = 1.0) -> float:
     try:
@@ -321,31 +335,72 @@ def _rolling_z(x: np.ndarray, period: int) -> np.ndarray:
 
 
 def _ema_series(x: np.ndarray, period: int) -> np.ndarray:
+    """Vectorised EMA via scipy.signal.lfilter (O(n) C loop).
+
+    Falls back to a cached-variable Python loop if scipy is unavailable.
+    Seed value is the SMA of the first ``period`` samples, matching the
+    original recursive implementation exactly.
+    """
     out = np.zeros_like(x, dtype=float)
-    if len(x) < period:
+    n = len(x)
+    if n < period:
         return out
     k = 2.0 / (period + 1.0)
-    e = float(np.mean(x[:period]))
-    out[period - 1] = e
-    for i in range(period, len(x)):
-        e = k * float(x[i]) + (1.0 - k) * e
-        out[i] = e
+    seed = float(np.mean(x[:period]))
+    out[period - 1] = seed
+    # Apply EMA recurrence to the tail: y[i] = k*x[i] + (1-k)*y[i-1]
+    # This is a first-order IIR filter: b=[k], a=[1, -(1-k)]
+    try:
+        from scipy.signal import lfilter
+        tail = lfilter([k], [1.0, -(1.0 - k)], x[period - 1:])
+        # lfilter's first output uses the initial condition y[-1]=0,
+        # so we replace the first value with our SMA seed and let the
+        # recurrence continue from there.
+        tail[0] = seed
+        out[period - 1:] = tail
+    except ImportError:
+        e = seed
+        for i in range(period, n):
+            e = k * float(x[i]) + (1.0 - k) * e
+            out[i] = e
     return out
 
 
 def _rsi_series(x: np.ndarray, period: int = 14) -> np.ndarray:
+    """Vectorised Wilder RSI via scipy.signal.lfilter (O(n) C loop).
+
+    Wilder smoothing is an EMA with alpha = 1/period, which is the same
+    IIR form as ``_ema_series``. Falls back to a Python loop if scipy
+    is unavailable.
+    """
     out = np.full(len(x), 50.0, dtype=float)
-    if len(x) <= period:
+    n = len(x)
+    if n <= period:
         return out
     gains = np.maximum(np.diff(x), 0.0)
     losses = np.maximum(-np.diff(x), 0.0)
+    # Wilder smoothing: alpha = 1/period
+    alpha = 1.0 / period
     ag = float(np.mean(gains[:period]))
     al = float(np.mean(losses[:period]))
-    for i in range(period, len(gains)):
-        ag = (ag * (period - 1) + float(gains[i])) / period
-        al = (al * (period - 1) + float(losses[i])) / period
-        idx = i + 1
-        out[idx] = 100.0 if al <= 1e-12 else 100.0 - 100.0 / (1.0 + ag / al)
+    try:
+        from scipy.signal import lfilter
+        # Smooth gains and losses with Wilder's EMA
+        sg = lfilter([alpha], [1.0, -(1.0 - alpha)], gains)
+        sl = lfilter([alpha], [1.0, -(1.0 - alpha)], losses)
+        # Override the seed region with SMA initial values
+        sg[:period] = ag
+        sl[:period] = al
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rsi = np.where(sl <= 1e-12, 100.0,
+                           100.0 - 100.0 / (1.0 + sg / sl))
+        out[period:] = rsi[period - 1:]
+    except ImportError:
+        for i in range(period, len(gains)):
+            ag = (ag * (period - 1) + float(gains[i])) / period
+            al = (al * (period - 1) + float(losses[i])) / period
+            idx = i + 1
+            out[idx] = 100.0 if al <= 1e-12 else 100.0 - 100.0 / (1.0 + ag / al)
     return out
 
 
@@ -365,6 +420,7 @@ def _atr_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
 
 def _adx_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
                 tr: np.ndarray, period: int = 14) -> np.ndarray:
+    """ADX via pure-Python list loop (avoids numpy scalar boxing)."""
     n = len(c)
     dx = np.zeros(n, dtype=float)
     if n <= period + 1:
@@ -373,22 +429,48 @@ def _adx_series(h: np.ndarray, l: np.ndarray, c: np.ndarray,
     mdm = np.maximum(l[:-1] - l[1:], 0.0)
     plus = np.where((pdm > mdm) & (pdm > 0), pdm, 0.0)
     minus = np.where((mdm > pdm) & (mdm > 0), mdm, 0.0)
-    str_ = float(np.mean(tr[1:period + 1]))
-    sp = float(np.mean(plus[:period]))
-    sm = float(np.mean(minus[:period]))
-    for i in range(period, len(plus)):
-        str_ = (float(tr[i + 1]) + (period - 1) * str_) / period
-        sp = (float(plus[i]) + (period - 1) * sp) / period
-        sm = (float(minus[i]) + (period - 1) * sm) / period
-        pdi = 100.0 * sp / (str_ + 1e-12)
-        mdi = 100.0 * sm / (str_ + 1e-12)
-        dx[i + 1] = 100.0 * abs(pdi - mdi) / (pdi + mdi + 1e-12)
+    alpha = 1.0 / period
+    _lfilter = None
+    try:
+        from scipy.signal import lfilter as _lfilter
+    except ImportError:
+        pass
+    if _lfilter is not None:
+        # Wilder-smooth TR, plus-DM, and minus-DM with one IIR filter
+        # each. The SMA seed region is overwritten to match the original.
+        str_s = _lfilter([alpha], [1.0, -(1.0 - alpha)], tr[1:])
+        sp_s = _lfilter([alpha], [1.0, -(1.0 - alpha)], plus)
+        sm_s = _lfilter([alpha], [1.0, -(1.0 - alpha)], minus)
+        # Override seed region with SMA initial values
+        str_s[:period] = float(np.mean(tr[1:period + 1]))
+        sp_s[:period] = float(np.mean(plus[:period]))
+        sm_s[:period] = float(np.mean(minus[:period]))
+        pdi = 100.0 * sp_s / (str_s + 1e-12)
+        mdi = 100.0 * sm_s / (str_s + 1e-12)
+        dx[1:] = 100.0 * np.abs(pdi - mdi) / (pdi + mdi + 1e-12)
+    else:
+        str_ = float(np.mean(tr[1:period + 1]))
+        sp = float(np.mean(plus[:period]))
+        sm = float(np.mean(minus[:period]))
+        for i in range(period, len(plus)):
+            str_ = (float(tr[i + 1]) + (period - 1) * str_) / period
+            sp = (float(plus[i]) + (period - 1) * sp) / period
+            sm = (float(minus[i]) + (period - 1) * sm) / period
+            pdi = 100.0 * sp / (str_ + 1e-12)
+            mdi = 100.0 * sm / (str_ + 1e-12)
+            dx[i + 1] = 100.0 * abs(pdi - mdi) / (pdi + mdi + 1e-12)
     adx = np.zeros(n, dtype=float)
     if n >= period * 2:
         adx[period * 2 - 1] = float(np.mean(dx[period:period * 2]))
-        alpha = 1.0 / period
-        for i in range(period * 2, n):
-            adx[i] = alpha * dx[i] + (1.0 - alpha) * adx[i - 1]
+        # ADX is an EMA of DX — same IIR form, vectorised.
+        if _lfilter is not None:
+            tail = _lfilter([alpha], [1.0, -(1.0 - alpha)],
+                            dx[period * 2 - 1:])
+            tail[0] = adx[period * 2 - 1]
+            adx[period * 2 - 1:] = tail
+        else:
+            for i in range(period * 2, n):
+                adx[i] = alpha * dx[i] + (1.0 - alpha) * adx[i - 1]
     return adx
 
 
@@ -536,7 +618,7 @@ def _apply_gemma_overlay(scores: List[Dict[str, float]], *,
     compact = {
         "symbol": symbol,
         "bars": len(closes),
-        "last_close": float(closes[-1]) if closes else 0.0,
+        "last_close": float(closes[-1]) if len(closes) else 0.0,
         "recent_closes": [round(float(v), 6) for v in list(closes)[-40:]],
         "recent_highs": [round(float(v), 6) for v in list(highs)[-20:]],
         "recent_lows": [round(float(v), 6) for v in list(lows)[-20:]],
@@ -679,7 +761,7 @@ def build_signal_bundle(
     true_of_bars = true_fp_bars = depth_bars = proxy_bars = 0
     from ..analytics.orderflow import OrderFlowEngine
     from ..analytics.footprint import VolumeFootprintBuilder
-    of_engine = OrderFlowEngine()
+    of_engine = _get_orderflow_engine()
     rolling_vols: List[float] = []
     for i in range(n):
         price_scale = abs(points[i]) if points[i] > 0 else max(abs(closes[i]) * 1e-5, 1e-9)

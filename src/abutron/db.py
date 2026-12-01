@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy import (Column, Float, Integer, String, Text, DateTime,
-                        UniqueConstraint, create_engine, func, select)
+                        UniqueConstraint, create_engine, func, select, text)
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from .config import ENGINE_DB, PORTAL_DB
@@ -64,6 +64,14 @@ class AccountRow(Base):
     equity: Mapped[float] = mapped_column(Float, default=0.0)
     account_currency: Mapped[str] = mapped_column(String(8), default="")
     native_positions_verified: Mapped[int] = mapped_column(Integer, default=0)
+    # Issue #36: exposure certification is now bound to authenticated
+    # broker-native evidence. These columns record the proof that set
+    # native_positions_verified=1 — the native export nonce, the open
+    # position count, a digest of the snapshot, and the certification time.
+    exposure_nonce: Mapped[str] = mapped_column(String(64), default="")
+    exposure_snapshot_count: Mapped[int] = mapped_column(Integer, default=0)
+    exposure_snapshot_digest: Mapped[str] = mapped_column(String(128), default="")
+    exposure_certified_at: Mapped[str] = mapped_column(String(32), default="")
 
 
 class LinkAttemptRow(Base):
@@ -154,6 +162,19 @@ class OrderReceiptRow(Base):
     reconciled_state: Mapped[str] = mapped_column(String(32), default="PENDING")
     received_at: Mapped[str] = mapped_column(String(32), default="")
     reason_code: Mapped[str] = mapped_column(String(64), default="")
+    # Issue #36: broker-native stop-risk reconciliation. These fields are
+    # populated by the native exposure publisher from the broker snapshot's
+    # OrderCalcProfit and read by RiskEngine.aggregate_owner_risk. They MUST
+    # originate from a broker-reconciled native position, never from a
+    # registry estimate.
+    broker_native_stop_risk_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    broker_native_ordercalcprofit_verified: Mapped[int] = mapped_column(Integer, default=0)
+    native_position_ticket: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    # Broker-confirmed SL/TP from native evidence (closed-position
+    # reconciliation). These record the broker's actual protective stop
+    # levels, not the model's requested values.
+    broker_sl: Mapped[float] = mapped_column(Float, default=0.0)
+    broker_tp: Mapped[float] = mapped_column(Float, default=0.0)
 
 
 class LedgerRow(Base):
@@ -295,9 +316,23 @@ def _migrate_columns(engine, table: str, columns: Dict[str, str]) -> None:
 
 class EngineDB:
     def __init__(self, path: str = ENGINE_DB):
-        self._engine = create_engine(f"sqlite:///{path}", future=True)
+        # WAL mode: readers don't block writers and writers don't block
+        # readers. synchronous=NORMAL is safe with WAL and avoids an
+        # fsync on every commit. This alone removes the per-write disk
+        # stall that dominated the tick-loop hot path.
+        self._engine = create_engine(
+            f"sqlite:///{path}", future=True,
+            connect_args={"check_same_thread": False},
+        )
+        with self._engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA synchronous=NORMAL"))
+            conn.execute(text("PRAGMA temp_store=MEMORY"))
+            conn.execute(text("PRAGMA cache_size=-65536"))  # 64 MB page cache
         self._session: Optional[Session] = None
         self._thread = threading.current_thread()
+        # Pending writes buffered for batch commit.
+        self._pending_adds: List[Any] = []
         with _lock:
             Base.metadata.create_all(self._engine)
             _migrate_columns(self._engine, "accounts", {
@@ -309,6 +344,10 @@ class EngineDB:
                 "equity": "FLOAT DEFAULT 0",
                 "account_currency": "VARCHAR(8) DEFAULT ''",
                 "native_positions_verified": "INTEGER DEFAULT 0",
+                "exposure_nonce": "VARCHAR(64) DEFAULT ''",
+                "exposure_snapshot_count": "INTEGER DEFAULT 0",
+                "exposure_snapshot_digest": "VARCHAR(128) DEFAULT ''",
+                "exposure_certified_at": "VARCHAR(32) DEFAULT ''",
             })
             _migrate_columns(self._engine, "candidates", {
                 "price": "FLOAT DEFAULT 0",
@@ -320,6 +359,13 @@ class EngineDB:
                 "trail_k": "FLOAT DEFAULT 0",
                 "trail_stop": "FLOAT DEFAULT 0",
                 "trail_plan": "TEXT DEFAULT '{}'",
+            })
+            _migrate_columns(self._engine, "order_receipts", {
+                "broker_native_stop_risk_usd": "FLOAT DEFAULT 0",
+                "broker_native_ordercalcprofit_verified": "INTEGER DEFAULT 0",
+                "native_position_ticket": "INTEGER DEFAULT 0",
+                "broker_sl": "FLOAT DEFAULT 0",
+                "broker_tp": "FLOAT DEFAULT 0",
             })
 
     @property
@@ -350,7 +396,9 @@ class EngineDB:
                       "conn_status", "conn_updated_at", "conn_error",
                       "worker_binding", "broker_verified_at",
                       "equity", "account_currency",
-                      "native_positions_verified"):
+                      "native_positions_verified",
+                      "exposure_nonce", "exposure_snapshot_count",
+                      "exposure_snapshot_digest", "exposure_certified_at"):
                 if k in acct:
                     setattr(row, k, acct[k])
             s.commit()
@@ -383,6 +431,18 @@ class EngineDB:
         row = self.session.get(CandidateRow, candidate_id)
         return _row_dict(row) if row else None
 
+    def get_candidates_batch(
+        self, candidate_ids: List[str]
+    ) -> Dict[str, Dict[str, Any]]:
+        """Fetch multiple candidates in one query (avoids N+1 pattern).
+
+        Returns a dict keyed by candidate_id; missing IDs are absent.
+        """
+        if not candidate_ids:
+            return {}
+        stmt = select(CandidateRow).where(CandidateRow.candidate_id.in_(candidate_ids))
+        return {r.candidate_id: _row_dict(r) for r in self.session.scalars(stmt)}
+
     def set_candidate_state(self, candidate_id: str, state: str,
                             reason_code: str = "") -> None:
         with _lock:
@@ -401,10 +461,76 @@ class EngineDB:
         stmt = stmt.order_by(CandidateRow.created_at.desc()).limit(limit)
         return [_row_dict(r) for r in self.session.scalars(stmt)]
 
+    def add_candidates_batch(self, cands: List[Dict[str, Any]]) -> List[str]:
+        """Insert multiple candidates in a single commit.
+
+        Returns the list of candidate_ids that were actually inserted
+        (skipping duplicates by replay_key). One commit for the whole
+        batch — critical for the per-tick hot path where multiple
+        symbols generate candidates simultaneously.
+        """
+        if not cands:
+            return []
+        with _lock:
+            s = self.session
+            inserted: List[str] = []
+            for cand in cands:
+                if s.scalar(select(CandidateRow).where(
+                        CandidateRow.replay_key == cand["replay_key"])):
+                    continue
+                s.add(CandidateRow(**cand))
+                inserted.append(cand.get("candidate_id", ""))
+            s.commit()
+            return inserted
+
+    def set_candidate_states_batch(self, updates: List[Dict[str, Any]]) -> None:
+        """Update multiple candidate states in a single commit.
+
+        Each entry: {"candidate_id": str, "state": str, "reason_code": str}.
+        One commit instead of N for the dispatcher's per-candidate updates.
+        """
+        if not updates:
+            return
+        with _lock:
+            s = self.session
+            for u in updates:
+                row = s.get(CandidateRow, u["candidate_id"])
+                if row:
+                    row.execution_state = u["state"]
+                    rc = u.get("reason_code", "")
+                    if rc:
+                        row.reason_code = rc
+            s.commit()
+
     def add_receipt(self, r: Dict[str, Any]) -> None:
         with _lock:
             self.session.add(OrderReceiptRow(**r))
             self.session.commit()
+
+    def add_receipts_batch(self, receipts: List[Dict[str, Any]]) -> None:
+        """Insert multiple receipts in a single commit."""
+        if not receipts:
+            return
+        with _lock:
+            s = self.session
+            for r in receipts:
+                s.add(OrderReceiptRow(**r))
+            s.commit()
+
+    def add_ledger(self, row: Dict[str, Any]) -> None:
+        with _lock:
+            self.session.add(LedgerRow(**row))
+            self.session.commit()
+
+    def add_ledger_batch(self, rows: List[Dict[str, Any]]) -> None:
+        """Insert multiple ledger rows in a single commit."""
+        if not rows:
+            return
+        with _lock:
+            s = self.session
+            for row in rows:
+                s.add(LedgerRow(**row))
+            s.commit()
 
     def update_receipt(self, receipt_id: str, **kw) -> None:
         with _lock:
@@ -419,6 +545,20 @@ class EngineDB:
         stmt = select(OrderReceiptRow).order_by(OrderReceiptRow.received_at.desc()).limit(limit)
         if connection_id:
             stmt = stmt.where(OrderReceiptRow.connection_id == connection_id)
+        return [_row_dict(r) for r in self.session.scalars(stmt)]
+
+    def list_pending_reconciled_receipts(self, connection_id: str) -> List[Dict[str, Any]]:
+        """Receipts with execution_state ACK but still PENDING reconciliation.
+
+        These are positions that have been acknowledged by the broker but
+        whose protection evidence has not yet been verified. Includes both
+        currently-open and already-closed positions — the reconciler must
+        handle closed positions using historical native evidence.
+        """
+        stmt = select(OrderReceiptRow).where(
+            OrderReceiptRow.connection_id == connection_id,
+            OrderReceiptRow.execution_state == "ACK",
+            OrderReceiptRow.reconciled_state == "PENDING")
         return [_row_dict(r) for r in self.session.scalars(stmt)]
 
     def add_ledger(self, row: Dict[str, Any]) -> None:
@@ -566,7 +706,13 @@ class EngineDB:
 
 class PortalDB:
     def __init__(self, path: str = PORTAL_DB):
-        self._engine = create_engine(f"sqlite:///{path}", future=True)
+        self._engine = create_engine(
+            f"sqlite:///{path}", future=True,
+            connect_args={"check_same_thread": False},
+        )
+        with self._engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA synchronous=NORMAL"))
         with _lock:
             Base.metadata.create_all(self._engine)
         self._session: Optional[Session] = None
