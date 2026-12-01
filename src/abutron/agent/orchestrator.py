@@ -85,7 +85,7 @@ class AgentOrchestrator:
         decision.reasoning = context.extras.get("reasoning", {})
         decision.action = context.extras.get("action")
         gate = context.extras.get("gate_result", {})
-        decision.verdict = Verdict(gate.get("verdict", Verdict.SHADOW.value))
+        decision.verdict = Verdict(gate.get("verdict", Verdict.REJECT.value))
         decision.gate_reason = gate.get("reason", "")
         receipt = context.extras.get("execution_receipt")
         if receipt:
