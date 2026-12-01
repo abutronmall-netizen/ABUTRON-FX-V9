@@ -162,7 +162,8 @@ class UnifiedBrain(NexusBrain):
                orderflow: Optional[Dict[str, float]] = None,
                footprint: Optional[Dict[str, float]] = None,
                agent_scores: Optional[Dict[str, float]] = None,
-               regime: str = "") -> Any:
+               regime: str = "",
+               market_features: Optional[Sequence[float]] = None) -> Any:
         from .brain import detect_regime
         from .features import _atr
         closes = list(closes or [])
@@ -173,15 +174,58 @@ class UnifiedBrain(NexusBrain):
                                                 lows or closes, closes))
         if self.ensemble is None or not self.ensemble.members:
             return self._fallback_unified(symbol, regime)
-        feats = build_unified_feature_vector(
-            symbol=symbol, closes=closes, highs=highs, lows=lows,
-            orderflow=orderflow, footprint=footprint, regime=regime,
-            agent_scores=agent_scores, universe=self.symbol_ids)
+        if market_features is not None:
+            values = np.asarray(market_features, dtype=float)
+            if values.shape != (N_FEATURES,) or not np.isfinite(values).all():
+                raise ValueError("INVALID_CANONICAL_MARKET_FEATURE_VECTOR")
+            feats = values.tolist() + _one_hot(symbol, self.symbol_ids)
+        else:
+            feats = build_unified_feature_vector(
+                symbol=symbol, closes=closes, highs=highs, lows=lows,
+                orderflow=orderflow, footprint=footprint, regime=regime,
+                agent_scores=agent_scores, universe=self.symbol_ids)
+        # DEMO-only V50 Entry Intelligence repair. Use the same 49
+        # canonical features while neutralizing the V50 identity coefficient
+        # that overpowers bearish market features. This is a per-decision
+        # representation change, NOT an online model promotion or trade gate.
+        v50_demo_repair = (
+            symbol == "Volatility 50 Index.0"
+            and market_features is not None
+            and os.environ.get("ABUTRON_V50_DEMO_ENTRY_REPAIR") == "1"
+            and os.environ.get("ABUTRON_DERIV_PROJECT_MARKET") == "1"
+            and os.environ.get("ABUTRON_LIVE_TRADING_ENABLED", "").lower() == "false"
+        )
+        if v50_demo_repair:
+            identity_slot = N_FEATURES + self.symbol_ids.index(symbol)
+            if len(feats) != 49 or feats[identity_slot] != 1.0:
+                raise ValueError("V50_DEMO_REPAIR_IDENTITY_MAPPING_CHANGED")
+            feats[identity_slot] = 0.0
         x = np.asarray([feats], dtype=float)
         pred = self.ensemble.predict(x)
         # Aggressive mode: commit to a direction on any edge (no abstention),
         # except for an explicitly recorded, still-losing feature pattern.
         direction = pred.direction
+        if v50_demo_repair:
+            # Entry decision must respect directional evidence even in the
+            # existing high-volatility regime. A conflicting neural signal
+            # becomes HOLD; it is never blindly reversed into a SELL/BUY.
+            ema_direction = float(feats[6])
+            trend_direction = float(feats[19])
+            disagree = (
+                (direction == "BUY" and ema_direction < 0 and trend_direction < 0)
+                or (direction == "SELL" and ema_direction > 0 and trend_direction > 0)
+            )
+            if disagree:
+                from .brain import BrainProposal
+                return BrainProposal(
+                    symbol=symbol, direction="HOLD", conviction=0.0,
+                    confidence=0.0, uncertainty=pred.uncertainty,
+                    regime=regime, model_agreement=dict(pred.votes),
+                    position_size=0.0,
+                    rationale=("v50_demo_entry_hold_trend_conflict "
+                               f"neural={direction} ema={ema_direction:.5f} "
+                               f"trend={trend_direction:.5f}"),
+                    brain_version=self.VERSION, trained=True, features=list(feats))
         blocked, guard_reason = self.loss_guard.should_block(
             symbol=symbol, direction=direction, regime=regime, features=feats)
         if blocked:
@@ -195,7 +239,8 @@ class UnifiedBrain(NexusBrain):
                 brain_version=self.VERSION, trained=True, features=list(feats))
         conviction = min(pred.conviction, self.max_conviction)
         position_size = float(min(self.size_cap, 0.25 + 0.75 * conviction))
-        rationale = (f"unified ensemble={pred.members} dir={direction} "
+        rationale = (("v50_demo_entry_debiased49 " if v50_demo_repair else "")
+                     + f"unified ensemble={pred.members} dir={direction} "
                      f"conv={conviction:.3f} conf={pred.confidence:.3f} "
                      f"unc={pred.uncertainty:.3f} size={position_size:.3f} "
                      f"regime={regime} sym={symbol}")
