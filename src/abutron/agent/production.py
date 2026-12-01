@@ -69,6 +69,8 @@ class AgenticDecisionEngine:
         # (symbol, timeframe) -> list of closed candles (most-recent-last).
         # In production this is populated from the native history export.
         self._history_store: Dict[tuple, List[Candle]] = {}
+        # Optional native sizing context (FP demo broker-dollar RiskGuard).
+        self.sizing_context: Dict[str, Any] = {}
 
     # ------------------------------------------------------------------ #
     def set_history(self, symbol: str, timeframe: str,
@@ -92,6 +94,7 @@ class AgenticDecisionEngine:
         quotes: List[Quote],
         account: Dict[str, Any],
         orderflow_trades: Optional[Dict[str, list]] = None,
+        orderflow_source: str = "unknown",
         tick_size: float = 0.0001,
         equity: Optional[float] = None,
         balance: Optional[float] = None,
@@ -115,7 +118,8 @@ class AgenticDecisionEngine:
             seen_symbols.add(c.symbol)
             candidate = self._evaluate_symbol(
                 c, quotes_by_sym.get(c.symbol), connection_id, broker,
-                owner_id, account, equity, orderflow_trades or {})
+                owner_id, account, equity, orderflow_trades or {},
+                orderflow_source)
             if candidate is not None:
                 candidates.append(candidate)
 
@@ -135,22 +139,54 @@ class AgenticDecisionEngine:
         account: Dict[str, Any],
         equity: float,
         orderflow_trades: Dict[str, list],
+        orderflow_source: str = "unknown",
     ) -> Optional[Candidate]:
         # Build the agentic context from the closed candle + quote.
         orderflow = self._orderflow_summary(c, orderflow_trades)
+        footprint = self._compute_footprint(c, orderflow_trades,
+                                            orderflow_source)
         portfolio = {
             "equity": equity,
             "connection_id": connection_id,
             "owner_id": owner_id,
             "broker": broker,
         }
+        sizing = getattr(self, "sizing_context", None) or {}
+        if sizing:
+            used = float(sizing.get("owner_open_risk_usd") or 0.0)
+            owner_eq = float(sizing.get("owner_equity_usd") or equity or 0.0)
+            portfolio["risk_used_usd"] = used
+            portfolio["owner_equity_usd"] = owner_eq
+            portfolio["exposure_by_symbol"] = dict(
+                sizing.get("exposure_by_symbol") or {})
+            if owner_eq > 0:
+                portfolio["risk_fraction"] = used / owner_eq
         # Build the OHLC series for the brain's feature builder. The
         # unified brain needs a series (not a single bar) to compute
         # returns/ATR and build the full feature vector.
         hist = self._history(c)
-        closes = [float(x.close) for x in hist if x.closed]
-        highs = [float(x.high) for x in hist if x.closed]
-        lows = [float(x.low) for x in hist if x.closed]
+        closed_hist = [x for x in hist if x.closed]
+        closes = [float(x.close) for x in closed_hist]
+        highs = [float(x.high) for x in closed_hist]
+        lows = [float(x.low) for x in closed_hist]
+        # Canonical, pre-entry 23-feature representation shared with
+        # broker-closed trade learning. Archives have OHLC without volume;
+        # do not invent exchange tape or Bookmap prints.
+        canonical_extras = {}
+        if len(closed_hist) >= 120:
+            from ..brain.signals import build_signal_bundle
+            bars = [
+                {"open_time": x.open_time, "open": float(x.open),
+                 "high": float(x.high), "low": float(x.low),
+                 "close": float(x.close), "volume": 0.0, "point": 0.0}
+                for x in closed_hist[-160:]]
+            signal = build_signal_bundle(
+                bars, symbol=c.symbol, use_gemma=False, window=120)
+            canonical_extras = {
+                "native_causal_market_features": signal.market_features[-1],
+                "native_causal_market_regime": signal.regimes[-1],
+                "native_causal_signal_version": signal.sources["version"],
+            }
         context = AgentContext(
             symbol=c.symbol,
             timeframe=c.timeframe,
@@ -161,17 +197,20 @@ class AgenticDecisionEngine:
             spread=float(getattr(quote, "spread", 0.0) or 0.0)
             if quote else 0.0,
             orderflow=orderflow,
-            footprint={},
+            footprint=footprint,
             portfolio=portfolio,
-            extras={"account": account, "quote": _quote_dict(quote)},
+            extras={"account": account, "quote": _quote_dict(quote),
+                    **canonical_extras,
+                    **_sizing_extras(sizing)},
             closes=closes, highs=highs, lows=lows,
         )
 
         decision = self.orchestrator.decide(context)
+        _log_decision(decision)
 
         # Fail-closed: only a gate-approved, non-hold decision with a
         # real order action becomes a candidate.
-        if decision.verdict not in (Verdict.APPROVE, Verdict.SHADOW):
+        if decision.verdict is not Verdict.APPROVE:
             return None
         if decision.action is None or decision.action.kind != "submit_order":
             return None
@@ -245,12 +284,108 @@ class AgenticDecisionEngine:
             "buy_ratio": round(buys / total, 4),
         }
 
+    @staticmethod
+    def _compute_footprint(c: Candle,
+                           orderflow_trades: Dict[str, list],
+                           orderflow_source: str = "unknown") -> Dict[str, Any]:
+        """Compute a compact footprint from order-flow trade ticks.
+
+        Groups trades into price buckets around the candle's range and
+        reports buy/sell volume, imbalance, and POC (price of control).
+        This is market context for the decision engine — it does not
+        generate orders.
+
+        ``orderflow_source`` records the provenance of the input ticks.
+        MT5/MQL5 does not expose broker trade prints to EAs, so the
+        current source is ``"candle_derived"``: direction is inferred
+        from close vs open and size from tick volume. This is an
+        estimate of directional activity, NOT genuine aggressor
+        trade-by-trade order flow or real traded-volume delta.
+        """
+        ticks = orderflow_trades.get(c.symbol)
+        if not ticks or not ticks:
+            return {}
+        high = float(c.high or 0.0)
+        low = float(c.low or 0.0)
+        if high <= 0 or low <= 0 or high <= low:
+            return {}
+        # Bucket width: 10% of the candle range, capped to avoid
+        # excessive buckets on wide-range instruments.
+        range_size = high - low
+        bucket_width = max(range_size * 0.10, 1e-9)
+        buckets: Dict[float, dict] = {}
+        for t in ticks:
+            try:
+                price = float(t.get("price", 0.0))
+                size = float(t.get("size", 0.0))
+                side = str(t.get("side", "")).lower()
+            except (ValueError, TypeError):
+                continue
+            if price <= 0 or size <= 0 or side not in ("buy", "sell"):
+                continue
+            bucket_key = round(price / bucket_width) * bucket_width
+            b = buckets.setdefault(bucket_key, {
+                "price": bucket_key, "buy_vol": 0.0, "sell_vol": 0.0,
+                "total_vol": 0.0, "delta": 0.0})
+            if side == "buy":
+                b["buy_vol"] += size
+                b["delta"] += size
+            else:
+                b["sell_vol"] += size
+                b["delta"] -= size
+            b["total_vol"] += size
+        if not buckets:
+            return {}
+        # Find POC (price of control): bucket with the highest total volume.
+        poc_bucket = max(buckets.values(), key=lambda b: b["total_vol"])
+        # Build a compact footprint grid sorted by price.
+        grid = []
+        for b in sorted(buckets.values(), key=lambda x: x["price"]):
+            total = b["total_vol"]
+            grid.append({
+                "price": round(b["price"], 8),
+                "buy_vol": round(b["buy_vol"], 4),
+                "sell_vol": round(b["sell_vol"], 4),
+                "total_vol": round(total, 4),
+                "imbalance": round(b["delta"] / total, 4) if total > 0 else 0.0,
+                "delta": round(b["delta"], 4),
+            })
+        total_volume = sum(b["total_vol"] for b in buckets.values())
+        total_delta = sum(b["delta"] for b in buckets.values())
+        return {
+            "source": orderflow_source,
+            "poc": round(poc_bucket["price"], 8),
+            "poc_volume": round(poc_bucket["total_vol"], 4),
+            "total_volume": round(total_volume, 4),
+            "total_delta": round(total_delta, 4),
+            "buy_volume": round(sum(b["buy_vol"] for b in buckets.values()), 4),
+            "sell_volume": round(sum(b["sell_vol"] for b in buckets.values()), 4),
+            "grid": grid,
+        }
+
 
 def _side(tick: Any) -> str:
     if isinstance(tick, dict):
         side = str(tick.get("side", tick.get("action", ""))).upper()
         return "BUY" if side in ("BUY", "B") else "SELL"
     return "BUY"
+
+
+def _sizing_extras(sizing: Dict[str, Any]) -> Dict[str, Any]:
+    if not sizing:
+        return {}
+    return {
+        "native_specs": sizing.get("native_specs") or {},
+        "owner_open_risk_usd": sizing.get("owner_open_risk_usd"),
+        "owner_equity_usd": sizing.get("owner_equity_usd"),
+        "per_trade_risk_pct": sizing.get("per_trade_risk_pct"),
+        "risk_fraction": sizing.get("risk_fraction"),
+        "cost_report_path": sizing.get("cost_report_path"),
+        "feed_files": sizing.get("feed_files"),
+        "connection_id": sizing.get("connection_id"),
+        "account_suffix": sizing.get("account_suffix"),
+        "crm_db": sizing.get("crm_db"),
+    }
 
 
 def _quote_dict(quote: Optional[Quote]) -> Dict[str, Any]:
@@ -260,4 +395,39 @@ def _quote_dict(quote: Optional[Quote]) -> Dict[str, Any]:
         "bid": float(getattr(quote, "bid", 0.0) or 0.0),
         "ask": float(getattr(quote, "ask", 0.0) or 0.0),
         "spread": float(getattr(quote, "spread", 0.0) or 0.0),
+        "tick_size": float(getattr(quote, "tick_size", 0.0) or 0.0),
+        "point": float(getattr(quote, "point", 0.0) or 0.0),
     }
+
+
+def _log_decision(decision: Any) -> None:
+    """Per-symbol verdict/gate-reason log (env-gated, best effort, no effect)."""
+    import os
+    path = os.environ.get("ABUTRON_DECISION_LOG_PATH", "")
+    if not path:
+        return
+    try:
+        import json as _json
+        import time as _time
+        if os.path.exists(path) and os.path.getsize(path) > 20_000_000:
+            os.replace(path, path + ".1")
+        act = decision.action
+        reasoning = decision.reasoning or {}
+        rec = {"ts": round(_time.time(), 3), "symbol": decision.symbol,
+               "verdict": getattr(decision.verdict, "value", str(decision.verdict)),
+               "gate_reason": decision.gate_reason, "error": decision.error,
+               "intent": getattr(reasoning.get("signal"), "value", str(reasoning.get("signal"))),
+               "confidence": reasoning.get("confidence"),
+               "action": None if act is None else {
+                   "kind": act.kind, "dir": act.direction.value,
+                   "price": act.price, "sl": act.stop_loss, "tp": act.take_profit,
+                   "qty": act.quantity, "geometry": act.payload.get("geometry"),
+                   "stop_risk_usd": act.payload.get("stop_risk_usd"),
+                   "broker_exposure_usd": act.payload.get("broker_exposure_usd"),
+                   "broker_volume": act.payload.get("broker_volume"),
+                   "broker_notional_usd": act.payload.get("broker_notional_usd"),
+                   "max_per_trade_risk_usd": act.payload.get("max_per_trade_risk_usd")}}
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(_json.dumps(rec, separators=(",", ":"), default=str) + "\n")
+    except Exception:  # noqa: BLE001 - logging must never affect decisions
+        return
