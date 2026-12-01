@@ -1,0 +1,13 @@
+NEW  ops/v9-cutover/V9_PERFORMANCE_DEPLOYMENT_RUNBOOK.md
+NEW  scripts/run_live_demo_test.py
+2f496ec15980fde9f123b0118308e6d5bd51d8babca540709de46145f227e37b  src/abutron/apex/engine.py
+263367f9d4542532018550e44b9ac1e6a520e8aa73329ad0f253a7323e548d5d  src/abutron/apex/gemma.py
+f540169591af30bc07d0c58abf9b9d2bf1d6b76ed8abadfd92de56a5f436d5d3  src/abutron/brain/signals.py
+dd3bf0be7a1ab7ce65e8f1e030b0313aab7c1e8edd0972c1b6bc02129be12b5c  src/abutron/config.py
+8ff592fac49bc2b19fc37911bd427c6395a61bdf21f5b75a258e90233cbdc3a2  src/abutron/db.py
+cdd96c01ed61f688a276921608b58d6efb3361f44e9307b444db685fd9bc2089  src/abutron/execution/dispatcher.py
+a26efa6c8a1ad7ffa20356a4da46227db2bfecda4fb334fac47cc6080bddbe77  src/abutron/feeds/tick_ingestion.py
+8f091b70267dcec8a9c8a77499e83d134c69ec57c3506e62ac782a2f87cdf52e  src/abutron/main.py
+e5d9273ab52c14f3a127cd9f2ca042c74d1cf62e006ce529ebc09e48763c5438  tests/test_production_repairs.py
+NEW  tests/test_p22_perf_parity.py
+NEW  deploy/p22-perf/dropin-TEMPLATE.conf
